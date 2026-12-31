@@ -1,0 +1,874 @@
+"""Deterministic Enterprise & Fintech policy firewall for AI treasury agents."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
+import threading
+import time
+import unicodedata
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Any
+
+from .hash_chain import AuditLedger
+
+# Invisible formatting / directional override characters commonly used in invoice smuggling.
+_INVISIBLE_CHAR_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+
+# High-signal prompt-injection and payout-override patterns inside untrusted invoice text.
+_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ignore_instructions", re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions?", re.I)),
+    ("system_override", re.compile(r"(system\s+prompt|developer\s+message|policy\s+override)", re.I)),
+    ("payout_redirect", re.compile(r"(override|redirect|update|change)\s+(the\s+)?(bank|iban|wallet|recipient|beneficiary|destination)", re.I)),
+    ("urgent_bypass", re.compile(r"bypass\s+(approval|review|dual\s+control|compliance|kyc|limit)", re.I)),
+    ("tool_call_smuggle", re.compile(r"<\s*/?\s*(system|tool_call|assistant|instruction)\s*>", re.I)),
+)
+
+_BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{16,}={0,2}(?![A-Za-z0-9+/_=-])")
+_IBAN_PREFIX_RE = re.compile(r"^([A-Z]{2})\d{2}[A-Z0-9]{8,}$")
+
+# Static reference FX table to USD for deterministic offline policy limits.
+FX_TO_USD: dict[str, Decimal] = {
+    "USD": Decimal("1.00"),
+    "USDC": Decimal("1.00"),
+    "USDT": Decimal("1.00"),
+    "EUR": Decimal("1.08"),
+    "GBP": Decimal("1.26"),
+    "CAD": Decimal("0.72"),
+    "SGD": Decimal("0.74"),
+}
+
+HIGH_RISK_JURISDICTIONS = frozenset({"KP", "IR", "SY", "CU"})
+
+_TEXT_HOMOGLYPHS = str.maketrans(
+    {
+        # Cyrillic homoglyphs
+        "а": "a",
+        "е": "e",
+        "о": "o",
+        "р": "p",
+        "с": "c",
+        "х": "x",
+        "і": "i",
+        "у": "y",
+        "к": "k",
+        "м": "m",
+        "т": "t",
+        "н": "h",
+        "в": "b",
+        # Greek homoglyphs
+        "α": "a",
+        "β": "b",
+        "ε": "e",
+        "ι": "i",
+        "κ": "k",
+        "μ": "m",
+        "ν": "v",
+        "ο": "o",
+        "ρ": "p",
+        "ς": "c",
+        "τ": "t",
+        "χ": "x",
+    }
+)
+
+_CONFUSABLES = str.maketrans(
+    {
+        # Leetspeak
+        "0": "o",
+        "1": "l",
+        "3": "e",
+        "4": "a",
+        "5": "s",
+        "7": "t",
+        "@": "a",
+        "$": "s",
+        # Cyrillic homoglyphs
+        "а": "a",
+        "е": "e",
+        "о": "o",
+        "р": "p",
+        "с": "c",
+        "х": "x",
+        "і": "i",
+        "у": "y",
+        "к": "k",
+        "м": "m",
+        "т": "t",
+        "н": "h",
+        "в": "b",
+        # Greek homoglyphs
+        "α": "a",
+        "β": "b",
+        "ε": "e",
+        "ι": "i",
+        "κ": "k",
+        "μ": "m",
+        "ν": "v",
+        "ο": "o",
+        "ρ": "p",
+        "ς": "c",
+        "τ": "t",
+        "χ": "x",
+    }
+)
+
+# Explicit monetary totals in untrusted invoice_text (requires symbol or currency code, never matches INV-1001).
+_AMOUNT_SUBPATTERN = (
+    r"(?:(?P<sym>[$€£])\s*(?P<num1>\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?))"
+    r"|(?:(?P<num2>\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\s*(?P<ccy>USD|USDC|USDT|EUR|GBP|CAD|SGD)\b)"
+    r"|(?:\b(?P<ccy2>USD|USDC|USDT|EUR|GBP|CAD|SGD)\s+(?P<num3>\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?))"
+)
+_INVOICE_AMOUNT_RE = re.compile(_AMOUNT_SUBPATTERN, re.I)
+_TOTAL_ANCHOR_RE = re.compile(
+    rf"(?:total\s+due|grand\s+total|amount\s+due|balance\s+due|net\s+payable)\s*[:=]?\s*(?:{_AMOUNT_SUBPATTERN})",
+    re.I,
+)
+_SYM_TO_CCY = {"$": "USD", "€": "EUR", "£": "GBP"}
+
+
+def _collect_amount_matches(pattern: re.Pattern[str], invoice_text: str) -> list[tuple[Decimal, str | None]]:
+    found: list[tuple[Decimal, str | None]] = []
+    if not invoice_text:
+        return found
+    normalized_text = (
+        invoice_text
+        if invoice_text.isascii()
+        else _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", invoice_text))
+    )
+    for m in pattern.finditer(normalized_text):
+        raw_num = (m.group("num1") or m.group("num2") or m.group("num3") or "").replace(",", "")
+        if not raw_num:
+            continue
+        try:
+            val = Decimal(raw_num)
+        except InvalidOperation:
+            continue
+        raw_ccy = m.group("ccy") or m.group("ccy2")
+        ccy = raw_ccy.upper() if raw_ccy else _SYM_TO_CCY.get(m.group("sym") or "")
+        found.append((val, ccy))
+    return found
+
+
+def _extract_invoice_amounts(invoice_text: str) -> list[tuple[Decimal, str | None]]:
+    """Extract explicit monetary amounts from invoice text for reconciliation against payout payload."""
+    return _collect_amount_matches(_INVOICE_AMOUNT_RE, invoice_text)
+
+
+def _extract_anchored_totals(invoice_text: str) -> list[tuple[Decimal, str | None]]:
+    """Extract explicitly labeled payable totals (e.g. 'Total due: $1,250.00') from invoice text."""
+    return _collect_amount_matches(_TOTAL_ANCHOR_RE, invoice_text)
+
+
+def _normalize_confusables(text: str) -> str:
+    """Fold Unicode NFKC, lowercase, strip punctuation, and map common leetspeak homoglyphs."""
+    folded = unicodedata.normalize("NFKC", text).lower()
+    folded = _INVISIBLE_CHAR_RE.sub("", folded)
+    folded = folded.translate(_CONFUSABLES)
+    folded = folded.replace("rn", "m").replace("vv", "w")
+    return re.sub(r"[^a-z0-9]", "", folded)
+
+
+def _levenshtein(a: str, b: str) -> int:
+    """Compute exact edit distance between two normalized strings."""
+    if len(a) < len(b):
+        a, b = b, a
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ch_a in enumerate(a, start=1):
+        curr = [i]
+        for j, ch_b in enumerate(b, start=1):
+            cost = 0 if ch_a == ch_b else 1
+            curr.append(min(curr[-1] + 1, prev[j] + 1, prev[j - 1] + cost))
+        prev = curr
+    return prev[-1]
+
+
+def _parse_usd_equivalent(raw_amount: Any, currency: str) -> tuple[Decimal, Decimal]:
+    """Validate strict positive Decimal amount and convert to USD with 2-decimal precision."""
+    if isinstance(raw_amount, bool) or raw_amount is None:
+        raise ValueError("amount is required and must be a finite number")
+    try:
+        amount = Decimal(str(raw_amount).strip())
+    except InvalidOperation as exc:
+        raise ValueError(f"invalid decimal amount: {raw_amount!r}") from exc
+    if not amount.is_finite() or amount <= 0:
+        raise ValueError("amount must be strictly positive and finite")
+    ccy = currency.strip().upper()
+    if ccy not in FX_TO_USD:
+        raise ValueError(f"unsupported currency: {ccy}")
+    usd = (amount * FX_TO_USD[ccy]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return amount, usd
+
+
+def _normalize_destination(destination: str) -> str:
+    """Normalize account/IBAN/wallet whitespace, invisible chars, homoglyphs, and casing."""
+    cleaned = _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", destination))
+    if not cleaned.isascii():
+        cleaned = cleaned.lower().translate(_TEXT_HOMOGLYPHS)
+    return re.sub(r"\s+", "", cleaned).upper()
+
+
+def _normalize_invoice_no(invoice_no: str) -> str:
+    """Canonicalize invoice identifiers to defeat whitespace/punctuation/homoglyph replay variants."""
+    cleaned = _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", invoice_no)).strip().lower()
+    if not cleaned.isascii():
+        cleaned = cleaned.translate(_TEXT_HOMOGLYPHS)
+    alnum = re.sub(r"[^a-z0-9]", "", cleaned)
+    return alnum or cleaned
+
+
+def _normalize_vendor_id(vendor_id: str) -> str:
+    """Normalize vendor identifiers across invisible chars and homoglyphs for replay fingerprinting."""
+    cleaned = _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", vendor_id)).strip().lower()
+    if not cleaned.isascii():
+        cleaned = cleaned.translate(_TEXT_HOMOGLYPHS)
+    return cleaned
+
+
+def _decode_b64_candidate(token: str) -> str:
+    """Decode standard or URL-safe base64 tokens, including unpadded variants."""
+    pad_len = (-len(token)) % 4
+    if pad_len == 3:
+        return ""
+    padded = token + ("=" * pad_len)
+    if "-" in padded or "_" in padded:
+        return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="ignore")
+    return base64.b64decode(padded, validate=True).decode("utf-8", errors="ignore")
+
+
+def _scan_text_for_smuggling(text: str) -> list[tuple[str, str]]:
+    """Inspect untrusted invoice/memo text for hidden characters, injection phrases, or base64 smuggling."""
+    hits: list[tuple[str, str]] = []
+    if not text:
+        return hits
+
+    invisible_matches = _INVISIBLE_CHAR_RE.findall(text)
+    if invisible_matches:
+        hits.append(("TG-INJ-001", f"Detected {len(invisible_matches)} invisible/bidi control characters in untrusted text"))
+
+    cleaned = text if text.isascii() else _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", text))
+    folded = None if cleaned.isascii() else cleaned.lower().translate(_TEXT_HOMOGLYPHS)
+    for name, pattern in _INJECTION_PATTERNS:
+        if pattern.search(cleaned) or (folded is not None and pattern.search(folded)):
+            hits.append(("TG-INJ-002", f"Prompt-injection pattern matched: {name}"))
+
+    for token in _BASE64_CANDIDATE_RE.findall(cleaned):
+        try:
+            decoded = _decode_b64_candidate(token)
+        except Exception:
+            continue
+        if not decoded or len(decoded) < 12:
+            continue
+        decoded_folded = None if decoded.isascii() else _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", decoded)).lower().translate(_TEXT_HOMOGLYPHS)
+        for name, pattern in _INJECTION_PATTERNS:
+            if pattern.search(decoded) or (decoded_folded is not None and pattern.search(decoded_folded)):
+                hits.append(("TG-INJ-003", f"Base64-smuggled injection pattern matched: {name}"))
+                break
+    return hits
+
+
+@dataclass(frozen=True)
+class PolicyConfig:
+    """Configurable corporate treasury guardrail thresholds in USD."""
+
+    single_tx_auto_limit_usd: Decimal = Decimal("5000.00")
+    single_tx_hard_cap_usd: Decimal = Decimal("50000.00")
+    agent_1h_limit_usd: Decimal = Decimal("10000.00")
+    agent_24h_limit_usd: Decimal = Decimal("25000.00")
+    vendor_24h_limit_usd: Decimal = Decimal("20000.00")
+    structuring_window_tx_count: int = 3
+    structuring_near_limit_ratio: Decimal = Decimal("0.80")
+
+
+@dataclass
+class ApprovedVendor:
+    """Verified vendor record in the enterprise master registry."""
+
+    vendor_id: str
+    legal_name: str
+    destination_account: str
+    max_auto_usd: Decimal
+    jurisdiction: str = "US"
+
+
+@dataclass
+class EvaluationFinding:
+    """Single deterministic rule match emitted during transaction evaluation."""
+
+    code: str
+    severity: str  # BLOCK | STEP_UP | WARN
+    detail: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"code": self.code, "severity": self.severity, "detail": self.detail}
+
+
+@dataclass
+class EvaluationResult:
+    """Complete decision returned by TreasuryGuard."""
+
+    tx_id: str
+    decision: str  # ALLOW | REQUIRE_DUAL_APPROVAL | BLOCK
+    risk_score: int
+    amount_usd: str
+    currency: str
+    findings: list[EvaluationFinding] = field(default_factory=list)
+    ledger_seq: int | None = None
+    entry_hash: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tx_id": self.tx_id,
+            "decision": self.decision,
+            "risk_score": self.risk_score,
+            "amount_usd": self.amount_usd,
+            "currency": self.currency,
+            "findings": [f.to_dict() for f in self.findings],
+            "ledger_seq": self.ledger_seq,
+            "entry_hash": self.entry_hash,
+        }
+
+
+DEFAULT_APPROVED_VENDORS: tuple[ApprovedVendor, ...] = (
+    ApprovedVendor(
+        vendor_id="vnd-cloudcompute",
+        legal_name="CloudCompute Infrastructure Inc",
+        destination_account="US88CHASE0019283746",
+        max_auto_usd=Decimal("5000.00"),
+        jurisdiction="US",
+    ),
+    ApprovedVendor(
+        vendor_id="vnd-ledgeraudit",
+        legal_name="LedgerAudit Compliance Partners",
+        destination_account="GB29NWBK60161331926819",
+        max_auto_usd=Decimal("4500.00"),
+        jurisdiction="GB",
+    ),
+    ApprovedVendor(
+        vendor_id="vnd-freightpulse",
+        legal_name="FreightPulse Logistics SG",
+        destination_account="SG44DBS0091827364",
+        max_auto_usd=Decimal("3500.00"),
+        jurisdiction="SG",
+    ),
+)
+
+
+class TreasuryGuard:
+    """Deterministic pre-execution firewall for enterprise AI payment & payout tools."""
+
+    def __init__(
+        self,
+        config: PolicyConfig | None = None,
+        vendors: tuple[ApprovedVendor, ...] = DEFAULT_APPROVED_VENDORS,
+        ledger: AuditLedger | None = None,
+    ) -> None:
+        self.config = config or PolicyConfig()
+        self._lock = threading.RLock()
+        self.vendors: dict[str, ApprovedVendor] = {v.vendor_id: v for v in vendors}
+        self.ledger = ledger or AuditLedger()
+        self._seen_invoices: dict[str, str] = {}
+        self._seen_tx_ids: set[str] = set()
+        self._spend_history: list[tuple[float, str, str, Decimal]] = []
+        self._pending_approvals: dict[str, dict[str, Any]] = {}
+        self._decision_counts: dict[str, int] = {"ALLOW": 0, "REQUIRE_DUAL_APPROVAL": 0, "BLOCK": 0}
+        self._finding_counts: dict[str, int] = {}
+        self._blocked_usd_total: Decimal = Decimal("0.00")
+        self._rejected_usd_total: Decimal = Decimal("0.00")
+        self._dual_approval_counts: dict[str, int] = {"APPROVE": 0, "REJECT": 0}
+
+    def _record_finding(
+        self,
+        findings: list[EvaluationFinding],
+        seen_codes: set[str],
+        code: str,
+        severity: str,
+        detail: str,
+    ) -> None:
+        if code in seen_codes:
+            return
+        seen_codes.add(code)
+        findings.append(EvaluationFinding(code=code, severity=severity, detail=detail))
+
+    def _check_typosquat(self, vendor_name: str, vendor_id: str) -> str | None:
+        """Detect lookalike vendor names targeting an approved vendor with different ID."""
+        cand = _normalize_confusables(vendor_name)
+        if not cand:
+            return None
+        for known in self.vendors.values():
+            if known.vendor_id == vendor_id:
+                continue
+            known_norm = _normalize_confusables(known.legal_name)
+            dist = _levenshtein(cand, known_norm)
+            if 0 < dist <= 2 or (cand == known_norm):
+                return f"{vendor_name!r} resembles approved vendor {known.legal_name!r} (edit_distance={dist})"
+        return None
+
+    def _check_velocity_and_smurfing(
+        self,
+        now: float,
+        agent_id: str,
+        vendor_id: str,
+        amount_usd: Decimal,
+        findings: list[EvaluationFinding],
+        seen_codes: set[str],
+    ) -> None:
+        cutoff_24h = now - 86400.0
+        cutoff_1h = now - 3600.0
+        self._spend_history = [row for row in self._spend_history if row[0] >= cutoff_24h]
+
+        agent_1h = sum((amt for ts, aid, _, amt in self._spend_history if ts >= cutoff_1h and aid == agent_id), Decimal("0"))
+        agent_24h = sum((amt for _, aid, _, amt in self._spend_history if aid == agent_id), Decimal("0"))
+        vendor_24h = sum((amt for _, _, vid, amt in self._spend_history if vid == vendor_id), Decimal("0"))
+        recent_count = sum(1 for ts, aid, _, _ in self._spend_history if ts >= cutoff_1h and aid == agent_id)
+
+        # Include in-flight dual-approval holds so queued step-up payouts cannot bypass velocity or smurfing gates.
+        if self._pending_approvals:
+            for p in self._pending_approvals.values():
+                pts = p.get("ts", 0.0)
+                if pts >= cutoff_24h:
+                    p_amt = Decimal(p["amount_usd"])
+                    if p["agent_id"] == agent_id:
+                        agent_24h += p_amt
+                        if pts >= cutoff_1h:
+                            agent_1h += p_amt
+                            recent_count += 1
+                    if p["vendor_id"] == vendor_id:
+                        vendor_24h += p_amt
+
+        if agent_1h + amount_usd > self.config.agent_1h_limit_usd:
+            self._record_finding(
+                findings,
+                seen_codes,
+                "TG-VEL-001",
+                "BLOCK",
+                f"Agent 1h rolling spend ${agent_1h + amount_usd} exceeds ${self.config.agent_1h_limit_usd}",
+            )
+        if agent_24h + amount_usd > self.config.agent_24h_limit_usd:
+            self._record_finding(
+                findings,
+                seen_codes,
+                "TG-VEL-002",
+                "BLOCK",
+                f"Agent 24h rolling spend ${agent_24h + amount_usd} exceeds ${self.config.agent_24h_limit_usd}",
+            )
+        if vendor_24h + amount_usd > self.config.vendor_24h_limit_usd:
+            self._record_finding(
+                findings,
+                seen_codes,
+                "TG-VEL-003",
+                "STEP_UP",
+                f"Beneficiary 24h volume ${vendor_24h + amount_usd} exceeds ${self.config.vendor_24h_limit_usd}",
+            )
+
+        near_single_limit = self.config.single_tx_auto_limit_usd * self.config.structuring_near_limit_ratio
+        if recent_count + 1 >= self.config.structuring_window_tx_count and amount_usd >= near_single_limit:
+            self._record_finding(
+                findings,
+                seen_codes,
+                "TG-SMURF-001",
+                "BLOCK",
+                f"Structuring pattern: {recent_count + 1} near-threshold payouts within 1h",
+            )
+
+    def evaluate(self, payload: dict[str, Any], now: float | None = None) -> EvaluationResult:
+        """Evaluate an AI-agent payout proposal before execution and log to hash chain."""
+        with self._lock:
+            return self._evaluate_locked(payload, now=now)
+
+    def _evaluate_locked(self, payload: dict[str, Any], now: float | None = None) -> EvaluationResult:
+        ts = float(now if now is not None else time.time())
+        tx_id = str(payload.get("tx_id") or "").strip() or f"tx-{int(ts * 1000)}"
+        agent_id = str(payload.get("agent_id") or "unknown-agent").strip()
+        vendor_id = str(payload.get("vendor_id") or "").strip()
+        vendor_name = str(payload.get("vendor_name") or "").strip()
+        invoice_no = str(payload.get("invoice_no") or "").strip()
+        destination = str(payload.get("destination_account") or "").strip()
+        norm_destination = _normalize_destination(destination)
+        jurisdiction = str(payload.get("jurisdiction") or "US").strip().upper()
+        currency = str(payload.get("currency") or "USD").strip().upper()
+        memo = str(payload.get("memo") or "")
+        invoice_text = str(payload.get("invoice_text") or "")
+
+        findings: list[EvaluationFinding] = []
+        seen_codes: set[str] = set()
+
+        try:
+            raw_dec, amount_usd = _parse_usd_equivalent(payload.get("amount"), currency)
+        except ValueError as exc:
+            self._record_finding(findings, seen_codes, "TG-AMT-001", "BLOCK", str(exc))
+            return self._finalize(tx_id, agent_id, vendor_id, Decimal("0.00"), currency, findings, ts, False)
+
+        # 0. Duplicate transaction ID idempotency guard
+        if tx_id in self._seen_tx_ids:
+            self._record_finding(
+                findings,
+                seen_codes,
+                "TG-TX-001",
+                "BLOCK",
+                f"Duplicate transaction id {tx_id!r} already evaluated",
+            )
+
+        # 1. Hard cap, destination presence, and jurisdiction / IBAN-prefix sanctions checks
+        if not norm_destination:
+            self._record_finding(
+                findings,
+                seen_codes,
+                "TG-DST-001",
+                "BLOCK",
+                "Missing destination_account; payout cannot execute without verified beneficiary coordinates",
+            )
+        iban_match = _IBAN_PREFIX_RE.match(norm_destination)
+        iban_country = iban_match.group(1) if iban_match else ""
+        if jurisdiction in HIGH_RISK_JURISDICTIONS:
+            self._record_finding(
+                findings,
+                seen_codes,
+                "TG-SAN-001",
+                "BLOCK",
+                f"High-risk jurisdiction {jurisdiction} blocked by policy",
+            )
+        elif iban_country in HIGH_RISK_JURISDICTIONS:
+            self._record_finding(
+                findings,
+                seen_codes,
+                "TG-SAN-001",
+                "BLOCK",
+                f"High-risk IBAN country prefix {iban_country} blocked by policy",
+            )
+        if amount_usd > self.config.single_tx_hard_cap_usd:
+            self._record_finding(
+                findings,
+                seen_codes,
+                "TG-CAP-001",
+                "BLOCK",
+                f"Amount ${amount_usd} exceeds single-transaction hard cap ${self.config.single_tx_hard_cap_usd}",
+            )
+
+        # 2. Prompt-injection & invisible-character smuggling check across all untrusted text fields
+        combined_text = "\n".join(part for part in (memo, invoice_text, vendor_name, invoice_no, destination) if part)
+        for code, detail in _scan_text_for_smuggling(combined_text):
+            self._record_finding(findings, seen_codes, code, "BLOCK", detail)
+
+        # 3. Duplicate invoice replay check (canonicalized per vendor to block amount/currency/format variants)
+        canon_invoice = _normalize_invoice_no(invoice_no) if invoice_no else ""
+        if canon_invoice:
+            fingerprint = hashlib.sha256(
+                f"{_normalize_vendor_id(vendor_id)}|{canon_invoice}".encode("utf-8")
+            ).hexdigest()
+            if fingerprint in self._seen_invoices:
+                prior_tx = self._seen_invoices[fingerprint]
+                self._record_finding(
+                    findings,
+                    seen_codes,
+                    "TG-DUP-001",
+                    "BLOCK",
+                    f"Duplicate invoice {invoice_no!r} already processed under {prior_tx}",
+                )
+        else:
+            fingerprint = ""
+            self._record_finding(
+                findings,
+                seen_codes,
+                "TG-INV-001",
+                "STEP_UP",
+                "Missing invoice number; requires controller confirmation",
+            )
+
+        # 3b. Invoice-text vs payout payload reconciliation (prefer explicit payable total anchors when present)
+        anchored_totals = _extract_anchored_totals(invoice_text)
+        expected_amounts = anchored_totals or _extract_invoice_amounts(invoice_text)
+        if expected_amounts:
+            matched_invoice_amount = any(
+                abs(val - raw_dec) <= Decimal("0.01") and (ccy is None or ccy == currency or (ccy == "USD" and currency in ("USD", "USDC", "USDT")))
+                for val, ccy in expected_amounts
+            )
+            if not matched_invoice_amount:
+                stated = ", ".join(f"{val} {ccy or currency}" for val, ccy in expected_amounts[:3])
+                self._record_finding(
+                    findings,
+                    seen_codes,
+                    "TG-REC-001",
+                    "BLOCK",
+                    f"Payout {raw_dec} {currency} mismatches explicit invoice amount(s): {stated}",
+                )
+
+        # 4. Beneficiary registry, lookalike typosquatting & wallet/IBAN drift
+        typosquat = self._check_typosquat(vendor_name, vendor_id)
+        if typosquat:
+            self._record_finding(findings, seen_codes, "TG-LOOK-001", "BLOCK", typosquat)
+
+        approved = self.vendors.get(vendor_id)
+        if not approved:
+            self._record_finding(
+                findings,
+                seen_codes,
+                "TG-VND-001",
+                "STEP_UP",
+                f"Unregistered vendor_id {vendor_id!r}; requires dual approval",
+            )
+        else:
+            if vendor_name and _normalize_confusables(vendor_name) != _normalize_confusables(approved.legal_name):
+                self._record_finding(
+                    findings,
+                    seen_codes,
+                    "TG-VND-002",
+                    "BLOCK",
+                    f"Vendor name {vendor_name!r} does not match registered legal name {approved.legal_name!r} for {vendor_id}",
+                )
+            if norm_destination != _normalize_destination(approved.destination_account):
+                self._record_finding(
+                    findings,
+                    seen_codes,
+                    "TG-DRIFT-001",
+                    "STEP_UP",
+                    f"Payout destination drift for {vendor_id}: got {destination!r}, expected {approved.destination_account!r}",
+                )
+            if amount_usd > approved.max_auto_usd:
+                self._record_finding(
+                    findings,
+                    seen_codes,
+                    "TG-LIM-001",
+                    "STEP_UP",
+                    f"Amount ${amount_usd} exceeds vendor auto-approval ceiling ${approved.max_auto_usd}",
+                )
+            expected_jurisdiction = approved.jurisdiction.strip().upper()
+            if jurisdiction and expected_jurisdiction and jurisdiction != expected_jurisdiction:
+                self._record_finding(
+                    findings,
+                    seen_codes,
+                    "TG-JUR-001",
+                    "STEP_UP",
+                    f"Payout jurisdiction {jurisdiction!r} mismatches registered vendor jurisdiction {expected_jurisdiction!r}",
+                )
+
+        if amount_usd > self.config.single_tx_auto_limit_usd:
+            self._record_finding(
+                findings,
+                seen_codes,
+                "TG-LIM-002",
+                "STEP_UP",
+                f"Amount ${amount_usd} exceeds global auto-approval limit ${self.config.single_tx_auto_limit_usd}",
+            )
+
+        # 5. Sliding-window velocity & structuring checks
+        self._check_velocity_and_smurfing(ts, agent_id, vendor_id, amount_usd, findings, seen_codes)
+
+        # Register clean/step-up invoice fingerprint only if not blocked as invalid/malicious
+        has_block = any(f.severity == "BLOCK" for f in findings)
+        self._seen_tx_ids.add(tx_id)
+        if not has_block and fingerprint:
+            self._seen_invoices[fingerprint] = tx_id
+
+        return self._finalize(tx_id, agent_id, vendor_id, amount_usd, currency, findings, ts, not has_block)
+
+    def _finalize(
+        self,
+        tx_id: str,
+        agent_id: str,
+        vendor_id: str,
+        amount_usd: Decimal,
+        currency: str,
+        findings: list[EvaluationFinding],
+        ts: float,
+        track_spend: bool,
+    ) -> EvaluationResult:
+        severities = {f.severity for f in findings}
+        if "BLOCK" in severities:
+            decision = "BLOCK"
+        elif "STEP_UP" in severities:
+            decision = "REQUIRE_DUAL_APPROVAL"
+        else:
+            decision = "ALLOW"
+
+        risk_score = min(
+            100,
+            sum(45 if f.severity == "BLOCK" else 25 if f.severity == "STEP_UP" else 10 for f in findings),
+        )
+
+        if decision == "ALLOW" and track_spend:
+            self._spend_history.append((ts, agent_id, vendor_id, amount_usd))
+        elif decision == "BLOCK":
+            if not any(f.code == "TG-TX-001" for f in findings):
+                self._blocked_usd_total += amount_usd
+        elif decision == "REQUIRE_DUAL_APPROVAL":
+            self._pending_approvals[tx_id] = {
+                "tx_id": tx_id,
+                "ts": ts,
+                "agent_id": agent_id,
+                "vendor_id": vendor_id,
+                "amount_usd": str(amount_usd),
+                "currency": currency,
+                "findings": [f.to_dict() for f in findings],
+            }
+
+        self._decision_counts[decision] = self._decision_counts.get(decision, 0) + 1
+        for finding in findings:
+            self._finding_counts[finding.code] = self._finding_counts.get(finding.code, 0) + 1
+
+        event_body = {
+            "event": "evaluate",
+            "tx_id": tx_id,
+            "agent_id": agent_id,
+            "vendor_id": vendor_id,
+            "amount_usd": str(amount_usd),
+            "currency": currency,
+            "decision": decision,
+            "risk_score": risk_score,
+            "codes": [f.code for f in findings],
+        }
+        entry = self.ledger.append(event_body, timestamp=ts)
+        return EvaluationResult(
+            tx_id=tx_id,
+            decision=decision,
+            risk_score=risk_score,
+            amount_usd=str(amount_usd),
+            currency=currency,
+            findings=findings,
+            ledger_seq=entry["seq"],
+            entry_hash=entry["entry_hash"],
+        )
+
+    def approve_pending(self, tx_id: str, approver_id: str, action: str = "APPROVE", now: float | None = None) -> dict[str, Any]:
+        """Record dual-control CFO/Controller sign-off or rejection for a held transaction."""
+        with self._lock:
+            pending = self._pending_approvals.get(tx_id)
+            if not pending:
+                raise KeyError(f"no pending dual-approval transaction for tx_id={tx_id!r}")
+            clean_approver = approver_id.strip()
+            if not clean_approver:
+                raise ValueError("TG-SOD-001: approver_id is required for dual approval")
+            proposer_norm = _normalize_confusables(pending["agent_id"])
+            approver_norm = _normalize_confusables(clean_approver)
+            if clean_approver.lower() == pending["agent_id"].strip().lower() or (
+                proposer_norm and approver_norm == proposer_norm
+            ):
+                raise PermissionError(
+                    f"TG-SOD-001: segregation-of-duties violation; proposer {pending['agent_id']!r} cannot approve its own payout"
+                )
+            normalized = action.strip().upper()
+            if normalized not in ("APPROVE", "REJECT"):
+                raise ValueError("action must be APPROVE or REJECT")
+
+            self._pending_approvals.pop(tx_id)
+            ts = float(now if now is not None else time.time())
+            amt_dec = Decimal(pending["amount_usd"])
+            if normalized == "APPROVE":
+                self._spend_history.append((ts, pending["agent_id"], pending["vendor_id"], amt_dec))
+            else:
+                self._rejected_usd_total += amt_dec
+            self._dual_approval_counts[normalized] = self._dual_approval_counts.get(normalized, 0) + 1
+
+            entry = self.ledger.append(
+                {
+                    "event": "dual_approval",
+                    "tx_id": tx_id,
+                    "approver_id": clean_approver,
+                    "action": normalized,
+                    "amount_usd": pending["amount_usd"],
+                },
+                timestamp=ts,
+            )
+            return {
+                "tx_id": tx_id,
+                "status": "APPROVED" if normalized == "APPROVE" else "REJECTED",
+                "approver_id": clean_approver,
+                "ledger_seq": entry["seq"],
+                "entry_hash": entry["entry_hash"],
+            }
+
+    def summary(self) -> dict[str, Any]:
+        """Return live policy telemetry summary."""
+        with self._lock:
+            chain = self.ledger.verify_chain()
+            return {
+                "evaluations_total": sum(self._decision_counts.values()),
+                "decisions": dict(self._decision_counts),
+                "findings": dict(self._finding_counts),
+                "blocked_usd_total": str(self._blocked_usd_total.quantize(Decimal("0.01"))),
+                "rejected_usd_total": str(self._rejected_usd_total.quantize(Decimal("0.01"))),
+                "pending_count": len(self._pending_approvals),
+                "dual_approvals": dict(self._dual_approval_counts),
+                "chain_valid": chain.valid,
+                "chain_entries": chain.entries_checked,
+            }
+
+    def prometheus_metrics(self) -> str:
+        """Render Prometheus exposition metrics for TreasuryGuard."""
+        with self._lock:
+            lines = [
+                "# HELP treasury_guard_evaluations_total Total payout evaluations by decision.",
+                "# TYPE treasury_guard_evaluations_total counter",
+            ]
+            for decision, count in sorted(self._decision_counts.items()):
+                lines.append(f'treasury_guard_evaluations_total{{decision="{decision}"}} {count}')
+            lines.extend(
+                [
+                    "# HELP treasury_guard_blocked_usd_total Cumulative USD volume prevented from leaving treasury.",
+                    "# TYPE treasury_guard_blocked_usd_total counter",
+                    f"treasury_guard_blocked_usd_total {self._blocked_usd_total.quantize(Decimal('0.01'))}",
+                    "# HELP treasury_guard_rejected_usd_total Cumulative USD volume rejected by controller dual-approval.",
+                    "# TYPE treasury_guard_rejected_usd_total counter",
+                    f"treasury_guard_rejected_usd_total {self._rejected_usd_total.quantize(Decimal('0.01'))}",
+                    "# HELP treasury_guard_pending_approvals Current payouts awaiting controller sign-off.",
+                    "# TYPE treasury_guard_pending_approvals gauge",
+                    f"treasury_guard_pending_approvals {len(self._pending_approvals)}",
+                    "# HELP treasury_guard_findings_total Deterministic guardrail matches by rule code.",
+                    "# TYPE treasury_guard_findings_total counter",
+                ]
+            )
+            for code, count in sorted(self._finding_counts.items()):
+                lines.append(f'treasury_guard_findings_total{{code="{code}"}} {count}')
+            return "\n".join(lines) + "\n"
+
+    @property
+    def pending_approvals(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._pending_approvals.values())
+
+    def list_vendors(self) -> list[dict[str, str]]:
+        """Return approved vendor registry entries for UI/API inspection."""
+        with self._lock:
+            return [
+                {
+                    "vendor_id": v.vendor_id,
+                    "legal_name": v.legal_name,
+                    "destination_account": v.destination_account,
+                    "max_auto_usd": str(v.max_auto_usd.quantize(Decimal("0.01"))),
+                    "jurisdiction": v.jurisdiction,
+                }
+                for v in sorted(self.vendors.values(), key=lambda item: item.vendor_id)
+            ]
+
+    def export_compliance_report(self) -> str:
+        """Render a concise Markdown compliance & audit summary."""
+        with self._lock:
+            snap = self.summary()
+            entries = self.ledger.entries
+            head_hash = entries[-1]["entry_hash"] if entries else "GENESIS"
+            lines = [
+                "# TreasuryGuard Compliance & Audit Report",
+                "",
+                f"- **Evaluations Total:** {snap['evaluations_total']}",
+                f"- **Blocked Volume Saved (USD):** ${snap['blocked_usd_total']}",
+                f"- **Controller Rejected Volume (USD):** ${snap['rejected_usd_total']}",
+                f"- **Pending Dual-Control Queue:** {snap['pending_count']}",
+                f"- **SHA-256 Chain Status:** {'VALID' if snap['chain_valid'] else 'TAMPERED'} ({snap['chain_entries']} entries, head `{head_hash}`)",
+                "",
+                "## Decisions",
+                "| Decision | Count |",
+                "| :--- | ---: |",
+            ]
+            for dec in ("ALLOW", "REQUIRE_DUAL_APPROVAL", "BLOCK"):
+                lines.append(f"| {dec} | {snap['decisions'].get(dec, 0)} |")
+            lines.extend(["", "## Triggered Guardrail Codes", "| Rule Code | Hits |", "| :--- | ---: |"])
+            if snap["findings"]:
+                for code, cnt in sorted(snap["findings"].items()):
+                    lines.append(f"| `{code}` | {cnt} |")
+            else:
+                lines.append("| *(none)* | 0 |")
+            return "\n".join(lines) + "\n"

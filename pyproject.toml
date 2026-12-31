@@ -1,0 +1,9 @@
+[project]
+name = "treasury-guard"
+version = "0.1.0"
+description = "Deterministic pre-execution policy firewall and SHA-256 audit ledger for enterprise AI finance agents"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
