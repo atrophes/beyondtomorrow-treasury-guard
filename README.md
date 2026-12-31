@@ -18,14 +18,14 @@ TreasuryGuard sits **in front of the payment execution tool** as a pure determin
 1. **23 Deterministic Guardrail Rules (`src/policy_engine.py`, `GET /api/rules`):**
    - `Decimal` exact FX normalization (`USD`, `USDC`, `USDT`, `EUR`, `GBP`, `CAD`, `SGD`)
    - Empty `destination_account` blocker (`TG-DST-001`) + `1 MiB` (`413`) HTTP body-size guard + chunked framing rejection (`400`) + `X-Content-Type-Options: nosniff` / `X-Frame-Options: DENY`
-   - Homoglyph-resistant invisible Unicode / bidi / base64 (incl. padded, unpadded & URL-safe) / phrase prompt-injection scanner (`TG-INJ-001..003`, folds Cyrillic/Greek confusables across untrusted invoices, vendor names, invoice IDs, destinations, `tx_id`, `agent_id`, and decoded base64)
-   - Canonical SHA-256 duplicate-invoice replay (normalizes `vendor_id` punctuation/homoglyphs, `invoice_no`, and beneficiary `destination_account` to block amount/currency/alias/lookalike replay variants) & NFKC/invisible-normalized non-inflating duplicate `tx_id` idempotency blockers (`TG-DUP-001`, `TG-TX-001`)
-   - Invoice-text vs payout-amount reconciliation blocker (`TG-REC-001`, NFKC/invisible/homoglyph-folded and anchored on explicit payable totals such as `Total due: $1,250.00`, `1,250.00 USD`, and `USD 1,250.00` to defeat decoy secondary amounts, conflicting payable totals, and Cyrillic/Greek/fullwidth obfuscation)
-   - Cross-script uppercase/lowercase Unicode homoglyph (Cyrillic `Ѕ/Ј/Һ/Ԝ/...`, Greek `Ι/Ν/Υ/Η/Ϲ/...`, leetspeak) + Levenshtein vendor typosquat detector (`TG-LOOK-001`, including mixed-script spoofs on registered `vendor_id`s) & registered legal-name mismatch blocker (`TG-VND-002`)
+   - Homoglyph-resistant invisible Unicode / bidi / base64 (incl. padded, unpadded & URL-safe) / URL-percent & HTML-entity / phrase prompt-injection scanner (`TG-INJ-001..003`, folds Cyrillic/Greek confusables across untrusted invoices, vendor names, invoice IDs, destinations, `tx_id`, `agent_id`, and decoded base64)
+   - Canonical SHA-256 duplicate-invoice replay (normalizes `vendor_id` punctuation/homoglyphs, `invoice_no`, and beneficiary `destination_account` to block amount/currency/alias/lookalike replay variants) & NFKC/invisible-normalized non-inflating duplicate `tx_id` idempotency blockers (`TG-DUP-001`, `TG-TX-001`), plus full `--ledger` restart state hydration
+   - Invoice-text vs payout-amount reconciliation blocker (`TG-REC-001`, NFKC/invisible/homoglyph-folded and anchored on explicit payable totals such as `Total due`, `Invoice total`, `Amount payable`, `Grand total`)
+   - Cross-script uppercase/lowercase Unicode homoglyph (Cyrillic `Ѕ/Ј/Һ/Ԝ/...`, Greek `Ι/Ν/Υ/Η/Ϲ/...`, leetspeak) + Levenshtein vendor typosquat detector (`TG-LOOK-001`, catching both `vendor_name` and `vendor_id` spoofs even when `vendor_name` is benign) & registered legal-name mismatch blocker (`TG-VND-002`)
    - ASCII decimal amount validation (`TG-AMT-001`) + collision-safe auto-generated `tx_id` sequence when omitted
    - Whitespace- and hyphen-normalized beneficiary payout-account drift & registered-vendor jurisdiction mismatch detection triggering `REQUIRE_DUAL_APPROVAL` (`TG-DRIFT-001`, `TG-JUR-001`), homoglyph-resistant Maker-Checker Segregation of Duties (`TG-SOD-001`), & `rejected_usd_total` telemetry
-   - Rolling `1h` and `24h` **canonical** `agent_id` (defeating case/Cyrillic/invisible-char rotation) and **beneficiary `vendor_id` + normalized `destination_account`** velocity caps & structuring detector including in-flight pending dual-approval holds (`TG-VEL-001..003`, `TG-SMURF-001`), protected by `threading.RLock` across concurrent HTTP bursts
-   - Sanctions / high-risk jurisdiction & separator/prefix/homoglyph-folded IBAN country-prefix enforcement (`TG-SAN-001`, catches `IBAN: IR-82-...` and Cyrillic/Greek lookalikes)
+   - Rolling `1h` and `24h` **canonical** `agent_id` (defeating case/Cyrillic/invisible-char rotation) and **canonical `vendor_id` + normalized `destination_account`** velocity caps & structuring detector including in-flight pending dual-approval holds (`TG-VEL-001..003`, `TG-SMURF-001`), protected by `threading.RLock` across concurrent HTTP bursts
+   - Sanctions / high-risk jurisdiction, separator/prefix/homoglyph-folded IBAN country-prefix, & labeled SWIFT/BIC country enforcement (`TG-SAN-001`, catches `IBAN: IR-82-...`, `SWIFT: BKKPKPPY`, and Cyrillic/Greek lookalikes)
 2. **MCP JSON-RPC 2.0 Tool Firewall (`src/mcp_firewall.py`):**
    - Exposes `propose_vendor_payout`, `list_pending_approvals`, `resolve_dual_approval` (enforcing `TG-SOD-001`), `verify_audit_chain`, and `get_audit_summary` over **both** HTTP `POST /mcp` and CLI stdio (`python3 -m src.mcp_firewall`).
 3. **Tamper-Evident SHA-256 Hash Chain (`src/hash_chain.py`):**
@@ -37,7 +37,7 @@ TreasuryGuard sits **in front of the payment execution tool** as a pure determin
 ## Quickstart
 
 ```bash
-# 1. Run automated test suite (26/26 unit, MCP, 413/chunked/type bounds, SoD, concurrency & live HTTP integration tests)
+# 1. Run automated test suite (27/27 unit, persistence hydration, MCP, 413/chunked/type bounds, SoD, concurrency & live HTTP integration tests)
 pytest -q
 
 # 2. Run reproducible adversarial demo + 5,000-evaluation benchmark

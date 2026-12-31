@@ -6,7 +6,7 @@ import json
 import sys
 from typing import Any
 
-from .policy_engine import TreasuryGuard
+from .policy_engine import TreasuryGuard, _coerce_scalar_text
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -89,7 +89,7 @@ def handle_mcp_request(guard: TreasuryGuard, msg: dict[str, Any]) -> dict[str, A
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "treasury-guard-mcp", "version": "0.5.0"},
+                "serverInfo": {"name": "treasury-guard-mcp", "version": "0.6.0"},
             },
         )
 
@@ -151,9 +151,9 @@ def handle_mcp_request(guard: TreasuryGuard, msg: dict[str, Any]) -> dict[str, A
         if tool_name == "resolve_dual_approval":
             try:
                 res = guard.approve_pending(
-                    tx_id=str(arguments.get("tx_id") or ""),
-                    approver_id=str(arguments.get("approver_id") or ""),
-                    action=str(arguments.get("action") or "APPROVE"),
+                    tx_id=_coerce_scalar_text(arguments, "tx_id"),
+                    approver_id=_coerce_scalar_text(arguments, "approver_id"),
+                    action=_coerce_scalar_text(arguments, "action", "APPROVE"),
                 )
             except (PermissionError, KeyError, ValueError) as exc:
                 err_payload = {"error": str(exc)}

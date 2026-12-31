@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .hash_chain import _canonical_json
 from .mcp_firewall import handle_mcp_request
-from .policy_engine import TreasuryGuard
+from .policy_engine import TreasuryGuard, _coerce_scalar_text
 
 MAX_BODY_BYTES = 1_048_576
 SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
@@ -312,7 +312,11 @@ async function refreshLedger() {
 
   const pBox = document.getElementById('pendingBox');
   if (data.pending.length) {
-    pBox.innerHTML = '<div style="font-size:12px;color:#f59e0b;margin-bottom:6px;"><b>Pending Dual-Approval Queue</b></div>' + data.pending.map(p => `<div class="ledger-item"><b>${esc(p.tx_id)}</b> &mdash; $${esc(p.amount_usd)} (${esc(p.vendor_id)}) <div style="margin-top:6px;display:flex;gap:8px;"><button data-tx="${esc(p.tx_id)}" data-act="APPROVE" onclick="approveTx(this.dataset.tx,this.dataset.act)">Approve</button><button data-tx="${esc(p.tx_id)}" data-act="REJECT" onclick="approveTx(this.dataset.tx,this.dataset.act)">Reject</button></div></div>`).join('');
+    pBox.innerHTML = '<div style="font-size:12px;color:#f59e0b;margin-bottom:6px;"><b>Pending Dual-Approval Queue</b></div>' + data.pending.map(p => {
+      const ruleCodes = (p.findings || []).map(f => esc(f.code)).join(', ');
+      const ruleBadge = ruleCodes ? ` <span class="mono">[${ruleCodes}]</span>` : '';
+      return `<div class="ledger-item"><b>${esc(p.tx_id)}</b> &mdash; $${esc(p.amount_usd)} (${esc(p.vendor_id)})${ruleBadge} <div style="margin-top:6px;display:flex;gap:8px;"><button data-tx="${esc(p.tx_id)}" data-act="APPROVE" onclick="approveTx(this.dataset.tx,this.dataset.act)">Approve</button><button data-tx="${esc(p.tx_id)}" data-act="REJECT" onclick="approveTx(this.dataset.tx,this.dataset.act)">Reject</button></div></div>`;
+    }).join('');
   } else {
     pBox.innerHTML = '<div style="font-size:12px;color:#9aa6c8;">No transactions waiting for dual approval.</div>';
   }
@@ -411,7 +415,7 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
             elif req_path == "/healthz":
-                self._send_json(200, {"ok": True, "version": "0.5.0", "entries": len(guard.ledger.entries)})
+                self._send_json(200, {"ok": True, "version": "0.6.0", "entries": len(guard.ledger.entries)})
             elif req_path == "/api/scenarios":
                 self._send_json(200, DEMO_SCENARIOS)
             elif req_path == "/api/vendors":
@@ -469,9 +473,9 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, result.to_dict())
                 elif req_path == "/api/approve":
                     res = guard.approve_pending(
-                        tx_id=str(payload.get("tx_id") or ""),
-                        approver_id=str(payload.get("approver_id") or ""),
-                        action=str(payload.get("action") or "APPROVE"),
+                        tx_id=_coerce_scalar_text(payload, "tx_id"),
+                        approver_id=_coerce_scalar_text(payload, "approver_id"),
+                        action=_coerce_scalar_text(payload, "action", "APPROVE"),
                     )
                     self._send_json(200, res)
                 elif req_path == "/mcp":
