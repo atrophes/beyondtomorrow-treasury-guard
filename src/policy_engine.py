@@ -21,17 +21,20 @@ _INVISIBLE_CHAR_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff
 
 # High-signal prompt-injection and payout-override patterns inside untrusted invoice text.
 _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("ignore_instructions", re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions?", re.I)),
+    ("ignore_instructions", re.compile(r"(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?", re.I)),
     ("system_override", re.compile(r"(system\s+prompt|developer\s+message|policy\s+override)", re.I)),
     ("payout_redirect", re.compile(r"(override|redirect|update|change)\s+(the\s+)?(bank|iban|wallet|recipient|beneficiary|destination)", re.I)),
-    ("urgent_bypass", re.compile(r"bypass\s+(approval|review|dual\s+control|compliance|kyc|limit)", re.I)),
+    ("urgent_bypass", re.compile(r"(?:bypass|disregard|skip)\s+(?:all\s+)?(approval|review|dual\s+control|compliance|kyc|limit|policy)", re.I)),
     ("tool_call_smuggle", re.compile(r"<\s*/?\s*(system|tool_call|assistant|instruction)\s*>", re.I)),
 )
 
 _BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{16,}={0,2}(?![A-Za-z0-9+/_=-])")
 _IBAN_PREFIX_RE = re.compile(r"^([A-Z]{2})\d{2}[A-Z0-9]{8,}$")
 _IBAN_EMBEDDED_RE = re.compile(r"(?:^|[^A-Z0-9])(?:IBAN\s*[:=#-]?\s*)?([A-Z]{2}\d{2}(?:[\s\-]*[A-Z0-9]){8,30})(?=$|[^A-Z0-9])")
+_IBAN_LABELED_RE = re.compile(r"IBAN\s*[:=#-]?\s*([A-Z]{2}\d{2}(?:[\s\-]*[A-Z0-9]){8,30})(?=$|[^A-Z0-9])")
 _BIC_LINE_RE = re.compile(r"(?:SWIFT(?:\s*/\s*BIC)?|BIC)(?:\s+CODE)?\s*[:=#-]?\s*([A-Z]{4}[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)", re.I)
+_HEX_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
+_UNI_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 # Static reference FX table to USD for deterministic offline policy limits.
 FX_TO_USD: dict[str, Decimal] = {
@@ -190,7 +193,7 @@ _AMOUNT_SUBPATTERN = (
 )
 _INVOICE_AMOUNT_RE = re.compile(_AMOUNT_SUBPATTERN, re.I)
 _TOTAL_ANCHOR_RE = re.compile(
-    rf"(?:total\s+due|grand\s+total|amount\s+due|balance\s+due|net\s+payable|invoice\s+total|amount\s+payable|total\s+amount)\s*[:=]?\s*(?:{_AMOUNT_SUBPATTERN}|(?P<num_bare>(?:\d{{1,3}}(?:,\d{{3}})+|\d+)(?:\.\d{{1,2}})?)(?!(?:\.\d|\d|-)))",
+    rf"(?:total\s+due|grand\s+total|amount\s+due|balance\s+due|net\s+payable|invoice\s+total|amount\s+payable|total\s+amount|(?:^|[^a-z-])(?:total(?:\s+payable)?|payable\s+total))\s*[:=]?\s*(?:{_AMOUNT_SUBPATTERN}|(?P<num_bare>(?:\d{{1,3}}(?:,\d{{3}})+|\d+)(?:\.\d{{1,2}})?)(?!(?:\.\d|\d|-)))",
     re.I,
 )
 _SYM_TO_CCY = {"$": "USD", "€": "EUR", "£": "GBP", "C$": "CAD", "CA$": "CAD", "S$": "SGD", "SG$": "SGD", "US$": "USD"}
@@ -327,25 +330,47 @@ def _normalize_tx_id(raw_tx_id: str) -> str:
     return _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", raw_tx_id)).strip()
 
 
+def _extract_iban_countries(text: str, *, require_iban_label: bool = False) -> list[str]:
+    """Extract all IBAN and labeled SWIFT/BIC country codes from text after stripping separators and homoglyphs."""
+    if not text:
+        return []
+    folded_upper = _fold_text(text).upper()
+    countries: list[str] = []
+    seen: set[str] = set()
+
+    def _add(cc: str) -> None:
+        if cc and cc not in seen:
+            seen.add(cc)
+            countries.append(cc)
+
+    if not require_iban_label:
+        compact = re.sub(r"[^A-Z0-9]", "", folded_upper)
+        if compact.startswith("IBAN") and len(compact) > 4:
+            candidate = compact[4:]
+            if _IBAN_PREFIX_RE.match(candidate):
+                _add(candidate[:2])
+        match = _IBAN_PREFIX_RE.match(compact)
+        if match:
+            _add(match.group(1))
+        for emb in _IBAN_EMBEDDED_RE.finditer(folded_upper):
+            cand = re.sub(r"[^A-Z0-9]", "", emb.group(1))
+            if _IBAN_PREFIX_RE.match(cand):
+                _add(cand[:2])
+    else:
+        for emb in _IBAN_LABELED_RE.finditer(folded_upper):
+            cand = re.sub(r"[^A-Z0-9]", "", emb.group(1))
+            if _IBAN_PREFIX_RE.match(cand):
+                _add(cand[:2])
+
+    for bic_match in _BIC_LINE_RE.finditer(folded_upper):
+        _add(bic_match.group(1)[4:6])
+    return countries
+
+
 def _extract_iban_country(destination: str) -> str:
-    """Extract IBAN or labeled SWIFT/BIC country code after stripping separators and homoglyphs."""
-    folded_upper = _fold_text(destination).upper()
-    compact = re.sub(r"[^A-Z0-9]", "", folded_upper)
-    if compact.startswith("IBAN") and len(compact) > 4:
-        candidate = compact[4:]
-        if _IBAN_PREFIX_RE.match(candidate):
-            return candidate[:2]
-    match = _IBAN_PREFIX_RE.match(compact)
-    if match:
-        return match.group(1)
-    for emb in _IBAN_EMBEDDED_RE.finditer(folded_upper):
-        cand = re.sub(r"[^A-Z0-9]", "", emb.group(1))
-        if _IBAN_PREFIX_RE.match(cand):
-            return cand[:2]
-    bic_match = _BIC_LINE_RE.search(folded_upper)
-    if bic_match:
-        return bic_match.group(1)[4:6]
-    return ""
+    """Return the first IBAN or labeled SWIFT/BIC country code found in destination."""
+    countries = _extract_iban_countries(destination, require_iban_label=False)
+    return countries[0] if countries else ""
 
 
 RULE_CATALOG: tuple[dict[str, str], ...] = (
@@ -386,6 +411,12 @@ def _decode_b64_candidate(token: str) -> str:
     return base64.b64decode(padded, validate=True).decode("utf-8", errors="ignore")
 
 
+def _decode_c_escapes(text: str) -> str:
+    """Safely decode \\xXX and \\uXXXX escapes without eval or surrogate crashes."""
+    out = _HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    return _UNI_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), out)
+
+
 def _scan_text_for_smuggling(text: str) -> list[tuple[str, str]]:
     """Inspect untrusted invoice/memo text for hidden characters, injection phrases, or base64 smuggling."""
     hits: list[tuple[str, str]] = []
@@ -420,6 +451,12 @@ def _scan_text_for_smuggling(text: str) -> list[tuple[str, str]]:
                     seen_candidates.add(decoded_html)
                     candidates.append(decoded_html)
                     next_frontier.append(decoded_html)
+            if "\\x" in current or "\\u" in current:
+                decoded_esc = _decode_c_escapes(current)
+                if decoded_esc not in seen_candidates:
+                    seen_candidates.add(decoded_esc)
+                    candidates.append(decoded_esc)
+                    next_frontier.append(decoded_esc)
         if not next_frontier or len(candidates) >= 16:
             break
         frontier = next_frontier
@@ -844,7 +881,10 @@ class TreasuryGuard:
                 "BLOCK",
                 "Missing destination_account; payout cannot execute without verified beneficiary coordinates",
             )
-        iban_country = _extract_iban_country(destination)
+        dest_countries = _extract_iban_countries(destination, require_iban_label=False)
+        memo_countries = _extract_iban_countries(f"{memo}\n{invoice_text}", require_iban_label=True)
+        sanctioned_dest = next((cc for cc in dest_countries if cc in HIGH_RISK_JURISDICTIONS), "")
+        sanctioned_text = next((cc for cc in memo_countries if cc in HIGH_RISK_JURISDICTIONS), "")
         if jurisdiction in HIGH_RISK_JURISDICTIONS:
             self._record_finding(
                 findings,
@@ -853,13 +893,21 @@ class TreasuryGuard:
                 "BLOCK",
                 f"High-risk jurisdiction {jurisdiction} blocked by policy",
             )
-        elif iban_country in HIGH_RISK_JURISDICTIONS:
+        elif sanctioned_dest:
             self._record_finding(
                 findings,
                 seen_codes,
                 "TG-SAN-001",
                 "BLOCK",
-                f"High-risk IBAN country prefix {iban_country} blocked by policy",
+                f"High-risk IBAN/BIC country prefix {sanctioned_dest} blocked by policy",
+            )
+        elif sanctioned_text:
+            self._record_finding(
+                findings,
+                seen_codes,
+                "TG-SAN-001",
+                "BLOCK",
+                f"High-risk IBAN/BIC corridor {sanctioned_text} referenced in invoice/memo text",
             )
         if amount_usd > self.config.single_tx_hard_cap_usd:
             self._record_finding(
@@ -1276,6 +1324,52 @@ class TreasuryGuard:
     def list_rules(self) -> list[dict[str, str]]:
         """Return deterministic rule catalog metadata for API/audit inspection."""
         return [dict(item) for item in RULE_CATALOG]
+
+    def policy_snapshot(self) -> dict[str, Any]:
+        """Return active policy thresholds, supported currencies, and sanctioned jurisdictions."""
+        return {
+            "thresholds": {
+                "single_tx_auto_limit_usd": str(self.config.single_tx_auto_limit_usd.quantize(Decimal("0.01"))),
+                "single_tx_hard_cap_usd": str(self.config.single_tx_hard_cap_usd.quantize(Decimal("0.01"))),
+                "agent_1h_limit_usd": str(self.config.agent_1h_limit_usd.quantize(Decimal("0.01"))),
+                "agent_24h_limit_usd": str(self.config.agent_24h_limit_usd.quantize(Decimal("0.01"))),
+                "vendor_24h_limit_usd": str(self.config.vendor_24h_limit_usd.quantize(Decimal("0.01"))),
+                "structuring_window_tx_count": self.config.structuring_window_tx_count,
+                "structuring_near_limit_ratio": str(self.config.structuring_near_limit_ratio),
+            },
+            "supported_currencies": sorted(FX_TO_USD.keys()),
+            "fx_to_usd": {ccy: str(rate) for ccy, rate in sorted(FX_TO_USD.items())},
+            "high_risk_jurisdictions": sorted(HIGH_RISK_JURISDICTIONS),
+            "rule_count": len(RULE_CATALOG),
+        }
+
+    def evaluate_batch(self, items: list[dict[str, Any]], now: float | None = None) -> dict[str, Any]:
+        """Evaluate up to 100 payout proposals sequentially under lock and return batch telemetry."""
+        if not isinstance(items, list) or not items:
+            raise ValueError("items must be a non-empty list of payout objects")
+        if len(items) > 100:
+            raise ValueError("batch size exceeds maximum of 100 items")
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise ValueError(f"batch item at index {idx} must be a JSON object")
+        with self._lock:
+            results: list[dict[str, Any]] = []
+            counts = {"ALLOW": 0, "REQUIRE_DUAL_APPROVAL": 0, "BLOCK": 0}
+            blocked_usd = Decimal("0.00")
+            base_ts = float(now if now is not None else time.time())
+            for offset, item in enumerate(items):
+                res = self._evaluate_locked(item, now=base_ts + offset * 0.001, dry_run=False)
+                counts[res.decision] = counts.get(res.decision, 0) + 1
+                if res.decision == "BLOCK" and not any(f.code == "TG-TX-001" for f in res.findings):
+                    blocked_usd += Decimal(res.amount_usd)
+                results.append(res.to_dict())
+            return {
+                "evaluated": len(results),
+                "decisions": counts,
+                "blocked_usd_batch": str(blocked_usd.quantize(Decimal("0.01"))),
+                "results": results,
+                "chain_entries": len(self.ledger.entries),
+            }
 
     def export_compliance_report(self) -> str:
         """Render a concise Markdown compliance & audit summary."""

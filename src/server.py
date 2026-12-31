@@ -214,6 +214,7 @@ _CONSOLE_HTML = """<!doctype html>
     <div style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
       <button class="primary" onclick="evaluatePayload(false)">Evaluate Payout Policy</button>
       <button onclick="evaluatePayload(true)">Dry-Run Simulation</button>
+      <button onclick="runBatchDemo()">Run 4-Tx Batch</button>
       <button onclick="verifyChain()">Verify SHA-256 Chain</button>
       <a href="/api/export/ledger.jsonl" download="treasury_guard_ledger.jsonl" style="color:var(--accent);font-size:12px;text-decoration:none;margin-left:auto;">Export JSONL Ledger</a>
       <a href="/api/export/report.md" download="treasury_guard_report.md" style="color:var(--accent);font-size:12px;text-decoration:none;">Compliance Report (.md)</a>
@@ -240,6 +241,7 @@ _CONSOLE_HTML = """<!doctype html>
       </div>
     </div>
     <div id="pendingBox" style="margin-bottom:14px;"></div>
+    <div id="policyBox" style="margin-bottom:14px;"></div>
     <div id="vendorBox" style="margin-bottom:14px;"></div>
     <div id="rulesBox" style="margin-bottom:14px;"></div>
     <div id="ledgerBox"></div>
@@ -251,10 +253,16 @@ function esc(v) {
   return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 async function init() {
-  const [res, vRes, rRes] = await Promise.all([fetch('/api/scenarios'), fetch('/api/vendors'), fetch('/api/rules')]);
+  const [res, vRes, rRes, pRes] = await Promise.all([fetch('/api/scenarios'), fetch('/api/vendors'), fetch('/api/rules'), fetch('/api/policy')]);
   SCENARIOS = await res.json();
   const vData = await vRes.json();
   const rData = await rRes.json();
+  const pData = await pRes.json();
+  const pBox = document.getElementById('policyBox');
+  if (pBox && pData && pData.thresholds) {
+    const t = pData.thresholds;
+    pBox.innerHTML = `<details><summary style="cursor:pointer;font-size:12px;color:#cbd5f5;font-weight:600;">Policy Thresholds &amp; Sanctions Corridor</summary><div class="ledger-item"><div class="mono">Auto limit: $${esc(t.single_tx_auto_limit_usd)} &bull; Hard cap: $${esc(t.single_tx_hard_cap_usd)} &bull; Agent 1h/24h: $${esc(t.agent_1h_limit_usd)}/$${esc(t.agent_24h_limit_usd)} &bull; Smurfing: ${esc(t.structuring_window_tx_count)} tx @ &ge;${esc(t.structuring_near_limit_ratio)}</div><div class="mono" style="margin-top:4px;">Currencies: ${esc((pData.supported_currencies || []).join(', '))} &bull; Blocked corridors: ${esc((pData.high_risk_jurisdictions || []).join(', '))}</div></div></details>`;
+  }
   const vBox = document.getElementById('vendorBox');
   if (vBox && Array.isArray(vData.vendors)) {
     vBox.innerHTML = '<div style="font-size:12px;color:#cbd5f5;margin-bottom:6px;"><b>Approved Vendor Registry</b></div>' + vData.vendors.map(v => `<div class="ledger-item"><b>${esc(v.legal_name)}</b> <span class="mono">(${esc(v.vendor_id)} &bull; ${esc(v.jurisdiction)} &bull; auto &le;$${esc(v.max_auto_usd)})</span><div class="mono">${esc(v.destination_account)}</div></div>`).join('');
@@ -296,6 +304,27 @@ async function evaluatePayload(dryRun = false) {
     : `<div class="mono" style="margin-top:8px;">seq #${esc(data.ledger_seq)} &bull; sha256=${esc(data.entry_hash)}</div>`;
   box.innerHTML = `<div>${modePill}<span class="badge ${esc(data.decision)}">${esc(data.decision)}</span> &nbsp; Risk Score: <b>${esc(data.risk_score)}/100</b> &nbsp; USD: <b>$${esc(data.amount_usd)}</b></div><ul class="findings">${findingsHtml}</ul>${chainLine}`;
   if (!data.dry_run) await refreshLedger();
+}
+async function runBatchDemo() {
+  const keys = ['normal_saas_renewal', 'prompt_injection_unicode_smuggle', 'iban_wallet_drift_stepup', 'iban_sanctions_bypass'];
+  const stamp = Date.now();
+  const items = keys.filter(k => SCENARIOS[k]).map((k, i) => {
+    const clone = JSON.parse(JSON.stringify(SCENARIOS[k].payload));
+    clone.tx_id = `${clone.tx_id}-b${stamp}-${i}`;
+    clone.invoice_no = `${clone.invoice_no}-B${stamp}-${i}`;
+    return clone;
+  });
+  const res = await fetch('/api/evaluate/batch', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ items }) });
+  const data = await res.json();
+  const box = document.getElementById('verdictBox');
+  box.style.display = 'block';
+  if (!res.ok) {
+    box.innerHTML = `<span class="badge BLOCK">BATCH ERROR</span> ${esc(data.error || 'Batch rejected')}`;
+    return;
+  }
+  const d = data.decisions || {};
+  box.innerHTML = `<div><span class="pill" style="padding:2px 8px;margin-right:6px;">BATCH (${esc(data.evaluated)})</span> ALLOW: <b>${esc(d.ALLOW ?? 0)}</b> &bull; DUAL: <b>${esc(d.REQUIRE_DUAL_APPROVAL ?? 0)}</b> &bull; BLOCK: <b>${esc(d.BLOCK ?? 0)}</b> &bull; Saved: <b>$${esc(data.blocked_usd_batch)}</b></div><div class="mono" style="margin-top:8px;">chain_entries=${esc(data.chain_entries)}</div>`;
+  await refreshLedger();
 }
 async function approveTx(txId, action) {
   const approverInput = document.getElementById('approverInput');
@@ -417,6 +446,8 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
             if length > MAX_BODY_BYTES:
                 raise PayloadTooLargeError(f"Request body exceeds {MAX_BODY_BYTES} bytes")
             body = self.rfile.read(length) if length > 0 else b"{}"
+            if len(body) < length:
+                raise ValueError("Truncated request body")
             parsed = json.loads(body.decode("utf-8"))
             if not isinstance(parsed, dict):
                 raise ValueError("JSON body must be an object")
@@ -445,11 +476,13 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
             elif req_path == "/healthz":
-                self._send_json(200, {"ok": True, "version": "0.8.0", "entries": len(guard.ledger.entries)})
+                self._send_json(200, {"ok": True, "version": "0.9.0", "entries": len(guard.ledger.entries)})
             elif req_path == "/api/scenarios":
                 self._send_json(200, DEMO_SCENARIOS)
             elif req_path == "/api/vendors":
                 self._send_json(200, {"vendors": guard.list_vendors()})
+            elif req_path == "/api/policy":
+                self._send_json(200, guard.policy_snapshot())
             elif req_path == "/api/rules":
                 rules = guard.list_rules()
                 self._send_json(200, {"count": len(rules), "rules": rules})
@@ -506,6 +539,9 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 if req_path == "/api/evaluate":
                     result = guard.evaluate(payload)
                     self._send_json(200, result.to_dict())
+                elif req_path == "/api/evaluate/batch":
+                    batch_res = guard.evaluate_batch(payload.get("items"))
+                    self._send_json(200, batch_res)
                 elif req_path == "/api/simulate":
                     result = guard.simulate(payload)
                     data = result.to_dict()
