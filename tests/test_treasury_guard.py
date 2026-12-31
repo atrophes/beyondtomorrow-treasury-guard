@@ -846,7 +846,7 @@ def test_http_security_headers_rejects_chunked_encoding_and_mcp_audit_summary() 
             assert r.headers.get("X-Content-Type-Options") == "nosniff"
             assert r.headers.get("X-Frame-Options") == "DENY"
             health = json.loads(r.read().decode("utf-8"))
-            assert health["version"] == "0.9.0"
+            assert health["version"] == "0.10.0"
         with urllib.request.urlopen(f"{base}/api/rules") as r:
             rules_data = json.loads(r.read().decode("utf-8"))
             assert rules_data["count"] == 23
@@ -1270,7 +1270,7 @@ def test_v060_ledger_restart_hydration_vendor_id_spoof_bic_sanctions_and_encoded
         base = f"http://127.0.0.1:{port}"
         with urllib.request.urlopen(f"{base}/healthz") as r:
             hz = json.loads(r.read().decode("utf-8"))
-            assert hz["version"] == "0.9.0"
+            assert hz["version"] == "0.10.0"
 
         bad_app = urllib.request.Request(
             f"{base}/api/approve",
@@ -1709,6 +1709,182 @@ def test_v090_multi_corridor_sanctions_total_anchor_escapes_and_batch_api() -> N
             html_page = r.read().decode("utf-8")
             assert 'id="policyBox"' in html_page
             assert "runBatchDemo()" in html_page
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_v010_simulate_non_mutating_suffix_spoof_parenthetical_anchor_csv_and_tx_proof(tmp_path: Path) -> None:
+    import csv
+    import io
+
+    from src.mcp_firewall import handle_mcp_request
+
+    # 1. Dry-run simulate() at far-future timestamp does NOT prune live _spend_history
+    guard = TreasuryGuard()
+    base_ts = 20000.0
+    for idx in range(2):
+        res = guard.evaluate(
+            _base_payload(
+                tx_id=f"tx-v010-vel-{idx}",
+                invoice_no=f"INV-V010-VEL-{idx}",
+                amount="4500.00",
+                invoice_text="CloudCompute Infrastructure Inc. Total: $4,500.00 USD.",
+            ),
+            now=base_ts + idx * 10,
+        )
+        assert res.decision == "ALLOW"
+
+    future_sim = guard.simulate(
+        _base_payload(
+            tx_id="tx-v010-sim-future",
+            invoice_no="INV-V010-SIM-FUTURE",
+            amount="4500.00",
+            invoice_text="CloudCompute Infrastructure Inc. Total: $4,500.00 USD.",
+        ),
+        now=base_ts + 200000.0,
+    )
+    assert future_sim.decision == "ALLOW"
+
+    live_third = guard.evaluate(
+        _base_payload(
+            tx_id="tx-v010-vel-3",
+            invoice_no="INV-V010-VEL-3",
+            amount="4500.00",
+            invoice_text="CloudCompute Infrastructure Inc. Total: $4,500.00 USD.",
+        ),
+        now=base_ts + 30.0,
+    )
+    assert live_third.decision == "BLOCK"
+    assert {"TG-VEL-001", "TG-SMURF-001"}.issubset({f.code for f in live_third.findings})
+
+    # 2. Legal-suffix swap vendor typosquatting triggers TG-LOOK-001 while distinct vendors do not
+    for idx, spoof_name in enumerate(("CloudCompute Infrastructure Corp", "LedgerAudit Compliance Inc"), start=1):
+        spoof = guard.evaluate(
+            _base_payload(
+                tx_id=f"tx-v010-suf-{idx}",
+                vendor_id=f"vnd-unreg-suf-{idx}",
+                vendor_name=spoof_name,
+                invoice_no=f"INV-V010-SUF-{idx}",
+                amount="900.00",
+                destination_account=f"US44NEWBANK00{idx}",
+                invoice_text=f"{spoof_name}. Total: $900.00 USD.",
+            ),
+            now=base_ts + 40.0 + idx,
+        )
+        assert spoof.decision == "BLOCK"
+        assert "TG-LOOK-001" in {f.code for f in spoof.findings}
+
+    legit_unreg = guard.evaluate(
+        _base_payload(
+            tx_id="tx-v010-legit-unreg",
+            vendor_id="vnd-apex-quantum",
+            vendor_name="Apex Quantum Computing Corp",
+            invoice_no="INV-V010-APEX-1",
+            amount="900.00",
+            destination_account="US44NEWBANK999",
+            invoice_text="Apex Quantum Computing Corp. Total: $900.00 USD.",
+        ),
+        now=base_ts + 50.0,
+    )
+    assert "TG-LOOK-001" not in {f.code for f in legit_unreg.findings}
+    assert legit_unreg.decision == "REQUIRE_DUAL_APPROVAL"
+
+    # 3. Parenthetical and compound total anchors prevent discount/subtotal bypasses
+    for idx, inv_txt in enumerate(
+        (
+            "CloudCompute Infrastructure Inc.\nDiscount: $100.00\nTotal (USD): $1,250.00",
+            "CloudCompute Infrastructure Inc.\nSubtotal: $900.00\nTotal amount due: $1,250.00 USD.",
+        ),
+        start=1,
+    ):
+        decoy_amt = "100.00" if idx == 1 else "900.00"
+        blocked_rec = guard.evaluate(
+            _base_payload(
+                tx_id=f"tx-v010-rec-blk-{idx}",
+                agent_id="ap-agent-rec",
+                invoice_no=f"INV-V010-REC-BLK-{idx}",
+                amount=decoy_amt,
+                invoice_text=inv_txt,
+            ),
+            now=base_ts + 60.0 + idx,
+        )
+        assert blocked_rec.decision == "BLOCK"
+        assert "TG-REC-001" in {f.code for f in blocked_rec.findings}
+
+        ok_rec = guard.evaluate(
+            _base_payload(
+                tx_id=f"tx-v010-rec-ok-{idx}",
+                agent_id="ap-agent-rec",
+                invoice_no=f"INV-V010-REC-OK-{idx}",
+                amount="1250.00",
+                invoice_text=inv_txt,
+            ),
+            now=base_ts + 70.0 + idx,
+        )
+        assert ok_rec.decision == "ALLOW"
+
+    # 4. --ledger restart preserves human-readable pending findings details
+    ledger_path = tmp_path / "v010_hydration.jsonl"
+    g_disk = TreasuryGuard(ledger=AuditLedger(ledger_path))
+    held = g_disk.evaluate(
+        _base_payload(
+            tx_id="tx-v010-hold",
+            agent_id="=HYPERLINK(\"http://evil\",\"agent\")",
+            vendor_id="vnd-new-consult",
+            vendor_name="Northwind Advisory Group",
+            invoice_no="INV-V010-HOLD",
+            amount="1400.00",
+            destination_account="US44NEWBANK888",
+            invoice_text="Northwind Advisory Group. Total (USD): $1,400.00",
+        ),
+        now=base_ts + 80.0,
+    )
+    assert held.decision == "REQUIRE_DUAL_APPROVAL"
+    g_reloaded = TreasuryGuard(ledger=AuditLedger(ledger_path))
+    reloaded_pending = g_reloaded.pending_approvals
+    assert len(reloaded_pending) == 1
+    assert "Unregistered vendor_id" in reloaded_pending[0]["findings"][0]["detail"]
+
+    # 5. Strict MCP JSON-RPC -32602 validation
+    bad_params = handle_mcp_request(g_reloaded, {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": "invalid"})
+    assert bad_params is not None and bad_params["error"]["code"] == -32602
+    bad_tool_args = handle_mcp_request(
+        g_reloaded,
+        {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "get_audit_summary", "arguments": ["bad"]}},
+    )
+    assert bad_tool_args is not None and bad_tool_args["error"]["code"] == -32602
+
+    # 6. HTTP /api/export/ledger.csv formula neutralization + /api/tx/<tx_id> proof endpoint
+    srv = create_server(host="127.0.0.1", port=0, ledger_path=str(ledger_path))
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base}/api/export/ledger.csv") as r:
+            assert r.status == 200
+            assert "text/csv" in r.headers.get("Content-Type", "")
+            csv_body = r.read().decode("utf-8")
+        rows = list(csv.DictReader(io.StringIO(csv_body)))
+        assert len(rows) == 1
+        assert rows[0]["tx_id"] == "tx-v010-hold"
+        assert rows[0]["agent_id"].startswith("'=HYPERLINK(")
+
+        with urllib.request.urlopen(f"{base}/api/tx/tx-v010-hold") as r:
+            proof = json.loads(r.read().decode("utf-8"))
+        assert proof["tx_id"] == "tx-v010-hold"
+        assert proof["pending_dual_approval"] is True
+        assert proof["chain_verification"]["valid"] is True
+        assert len(proof["entries"]) == 1
+
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"{base}/api/tx/tx-does-not-exist")
+        assert exc_info.value.code == 404
+
+        with urllib.request.urlopen(f"{base}/") as r:
+            html_page = r.read().decode("utf-8")
+        assert "/api/export/ledger.csv" in html_page
     finally:
         srv.shutdown()
         srv.server_close()

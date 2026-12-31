@@ -99,7 +99,10 @@ def handle_mcp_request(guard: TreasuryGuard, msg: dict[str, Any]) -> dict[str, A
 
     method = msg["method"]
     req_id = msg.get("id")
-    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    raw_params = msg.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return _rpc_error(req_id, -32602, "Invalid params: expected object")
+    params = raw_params or {}
 
     if method == "notifications/initialized":
         return None
@@ -110,7 +113,7 @@ def handle_mcp_request(guard: TreasuryGuard, msg: dict[str, Any]) -> dict[str, A
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "treasury-guard-mcp", "version": "0.9.0"},
+                "serverInfo": {"name": "treasury-guard-mcp", "version": "0.10.0"},
             },
         )
 
@@ -119,9 +122,12 @@ def handle_mcp_request(guard: TreasuryGuard, msg: dict[str, Any]) -> dict[str, A
 
     if method == "tools/call":
         tool_name = params.get("name")
-        arguments = params.get("arguments")
-        if not isinstance(arguments, dict):
-            arguments = {}
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            return _rpc_error(req_id, -32602, "Invalid params: tools/call requires a non-empty string 'name'")
+        raw_args = params.get("arguments")
+        if raw_args is not None and not isinstance(raw_args, dict):
+            return _rpc_error(req_id, -32602, "Invalid params: tools/call 'arguments' must be an object")
+        arguments = raw_args or {}
 
         if tool_name in ("propose_vendor_payout", "simulate_vendor_payout"):
             try:

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
 import html
+import io
 import re
 import threading
 import time
@@ -193,7 +195,7 @@ _AMOUNT_SUBPATTERN = (
 )
 _INVOICE_AMOUNT_RE = re.compile(_AMOUNT_SUBPATTERN, re.I)
 _TOTAL_ANCHOR_RE = re.compile(
-    rf"(?:total\s+due|grand\s+total|amount\s+due|balance\s+due|net\s+payable|invoice\s+total|amount\s+payable|total\s+amount|(?:^|[^a-z-])(?:total(?:\s+payable)?|payable\s+total))\s*[:=]?\s*(?:{_AMOUNT_SUBPATTERN}|(?P<num_bare>(?:\d{{1,3}}(?:,\d{{3}})+|\d+)(?:\.\d{{1,2}})?)(?!(?:\.\d|\d|-)))",
+    rf"(?:total\s+due|grand\s+total|amount\s+due|balance\s+due|net\s+payable|invoice\s+total|amount\s+payable|total\s+amount(?:\s+due)?|(?:^|[^a-z-])(?:total(?:\s+payable)?|payable\s+total))(?:\s*\([^()\n]{{1,32}}\))?\s*[:=]?\s*(?:{_AMOUNT_SUBPATTERN}|(?P<num_bare>(?:\d{{1,3}}(?:,\d{{3}})+|\d+)(?:\.\d{{1,2}})?)(?!(?:\.\d|\d|-)))",
     re.I,
 )
 _SYM_TO_CCY = {"$": "USD", "€": "EUR", "£": "GBP", "C$": "CAD", "CA$": "CAD", "S$": "SGD", "SG$": "SGD", "US$": "USD"}
@@ -247,11 +249,56 @@ def _fold_text(text: str, *, confusables: bool = False) -> str:
     return lowered
 
 
+_LEGAL_SUFFIXES: tuple[str, ...] = (
+    "incorporated",
+    "corporation",
+    "enterprises",
+    "solutions",
+    "services",
+    "holdings",
+    "partners",
+    "limited",
+    "company",
+    "group",
+    "corp",
+    "gmbh",
+    "inc",
+    "llc",
+    "llp",
+    "ltd",
+    "plc",
+    "pte",
+    "co",
+)
+
+
 def _normalize_confusables(text: str) -> str:
     """Fold Unicode NFKC, lowercase, strip punctuation, and map common leetspeak homoglyphs."""
     folded = _fold_text(text, confusables=True)
     folded = folded.replace("rn", "m").replace("vv", "w")
     return re.sub(r"[^a-z0-9]", "", folded)
+
+
+def _strip_legal_suffixes(norm_name: str) -> str:
+    """Strip trailing corporate legal suffixes when a long core brand stem remains."""
+    stem = norm_name
+    changed = True
+    while changed:
+        changed = False
+        for suffix in _LEGAL_SUFFIXES:
+            if stem.endswith(suffix) and len(stem) - len(suffix) >= 8:
+                stem = stem[: -len(suffix)]
+                changed = True
+                break
+    return stem
+
+
+def _csv_cell(val: Any) -> str:
+    """Neutralize spreadsheet formula injection (=, +, -, @, tab, CR) on CSV export."""
+    text = str(val if val is not None else "")
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
 
 
 def _levenshtein(a: str, b: str) -> int:
@@ -653,6 +700,18 @@ class TreasuryGuard:
                     if decision == "ALLOW":
                         self._spend_history.append((ts, norm_agent_id, norm_vendor_id, norm_destination, amt_dec))
                     elif decision == "REQUIRE_DUAL_APPROVAL" and tx_id:
+                        raw_findings = body.get("findings")
+                        if isinstance(raw_findings, list) and raw_findings and all(isinstance(item, dict) for item in raw_findings):
+                            hydrated_findings = [
+                                {
+                                    "code": str(item.get("code") or ""),
+                                    "severity": str(item.get("severity") or "STEP_UP"),
+                                    "detail": str(item.get("detail") or item.get("code") or ""),
+                                }
+                                for item in raw_findings
+                            ]
+                        else:
+                            hydrated_findings = [{"code": c, "severity": "STEP_UP", "detail": c} for c in codes]
                         self._pending_approvals[tx_id] = {
                             "tx_id": tx_id,
                             "ts": ts,
@@ -663,7 +722,7 @@ class TreasuryGuard:
                             "norm_destination": norm_destination,
                             "amount_usd": str(amt_dec),
                             "currency": currency,
-                            "findings": [{"code": c, "severity": "STEP_UP", "detail": c} for c in codes],
+                            "findings": hydrated_findings,
                         }
             elif event == "dual_approval":
                 tx_id = str(body.get("tx_id") or "")
@@ -703,8 +762,9 @@ class TreasuryGuard:
         findings.append(EvaluationFinding(code=code, severity=severity, detail=detail))
 
     def _check_typosquat(self, vendor_name: str, vendor_id: str) -> str | None:
-        """Detect lookalike vendor names or vendor IDs targeting an approved vendor."""
+        """Detect lookalike vendor names, legal-suffix swaps, or vendor IDs targeting an approved vendor."""
         cand = _normalize_confusables(vendor_name)
+        cand_stem = _strip_legal_suffixes(cand) if cand else ""
         cand_id = _normalize_confusables(vendor_id) if vendor_id and vendor_id not in self.vendors else ""
         for known in self.vendors.values():
             if known.vendor_id == vendor_id:
@@ -714,6 +774,11 @@ class TreasuryGuard:
                 dist = _levenshtein(cand, known_norm)
                 if 0 < dist <= 2 or (cand == known_norm):
                     return f"{vendor_name!r} resembles approved vendor {known.legal_name!r} (edit_distance={dist})"
+                known_stem = _strip_legal_suffixes(known_norm)
+                if len(cand_stem) >= 8 and len(known_stem) >= 8:
+                    stem_dist = _levenshtein(cand_stem, known_stem)
+                    if stem_dist <= 2:
+                        return f"{vendor_name!r} resembles approved vendor brand {known.legal_name!r} (stem_distance={stem_dist})"
             if cand_id:
                 known_id_norm = _normalize_confusables(known.vendor_id)
                 id_dist = _levenshtein(cand_id, known_id_norm)
@@ -731,22 +796,26 @@ class TreasuryGuard:
         amount_usd: Decimal,
         findings: list[EvaluationFinding],
         seen_codes: set[str],
+        *,
+        dry_run: bool = False,
     ) -> None:
         cutoff_24h = now - 86400.0
         cutoff_1h = now - 3600.0
-        self._spend_history = [row for row in self._spend_history if row[0] >= cutoff_24h]
+        recent_history = [row for row in self._spend_history if row[0] >= cutoff_24h]
+        if not dry_run:
+            self._spend_history = recent_history
 
-        agent_1h = sum((amt for ts, aid, _, _, amt in self._spend_history if ts >= cutoff_1h and aid == norm_agent_id), Decimal("0"))
-        agent_24h = sum((amt for _, aid, _, _, amt in self._spend_history if aid == norm_agent_id), Decimal("0"))
+        agent_1h = sum((amt for ts, aid, _, _, amt in recent_history if ts >= cutoff_1h and aid == norm_agent_id), Decimal("0"))
+        agent_24h = sum((amt for _, aid, _, _, amt in recent_history if aid == norm_agent_id), Decimal("0"))
         vendor_24h = sum(
             (
                 amt
-                for _, _, nvid, dst, amt in self._spend_history
+                for _, _, nvid, dst, amt in recent_history
                 if (norm_vendor_id and nvid == norm_vendor_id) or (norm_destination and dst == norm_destination)
             ),
             Decimal("0"),
         )
-        recent_count = sum(1 for ts, aid, _, _, _ in self._spend_history if ts >= cutoff_1h and aid == norm_agent_id)
+        recent_count = sum(1 for ts, aid, _, _, _ in recent_history if ts >= cutoff_1h and aid == norm_agent_id)
 
         # Include in-flight dual-approval holds so queued step-up payouts cannot bypass velocity or smurfing gates.
         if self._pending_approvals:
@@ -1058,7 +1127,16 @@ class TreasuryGuard:
             )
 
         # 5. Sliding-window velocity & structuring checks
-        self._check_velocity_and_smurfing(ts, norm_agent_id, norm_vendor_id, norm_destination, amount_usd, findings, seen_codes)
+        self._check_velocity_and_smurfing(
+            ts,
+            norm_agent_id,
+            norm_vendor_id,
+            norm_destination,
+            amount_usd,
+            findings,
+            seen_codes,
+            dry_run=dry_run,
+        )
 
         # Register clean/step-up invoice fingerprint only if not blocked and not dry-run
         has_block = any(f.severity == "BLOCK" for f in findings)
@@ -1167,6 +1245,8 @@ class TreasuryGuard:
             event_body["invoice_fp"] = invoice_fp
         if dest_fp:
             event_body["dest_fp"] = dest_fp
+        if findings:
+            event_body["findings"] = [f.to_dict() for f in findings]
         entry = self.ledger.append(event_body, timestamp=ts)
         return EvaluationResult(
             tx_id=tx_id,
@@ -1415,3 +1495,72 @@ class TreasuryGuard:
                         f"| {item.get('seq')} | `{_md_cell(b.get('tx_id', ''))}` | `{_md_cell(b.get('vendor_id', ''))}` | ${_md_cell(b.get('amount_usd', '0.00'))} | {_md_cell(b.get('decision', ''))} | `{_md_cell(codes)}` |"
                     )
             return "\n".join(lines) + "\n"
+
+    def export_ledger_csv(self) -> str:
+        """Render the audit ledger as formula-injection-safe RFC 4180 CSV."""
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(
+            [
+                "seq",
+                "timestamp",
+                "event",
+                "tx_id",
+                "agent_id",
+                "vendor_id",
+                "approver_id",
+                "amount_usd",
+                "currency",
+                "decision_or_action",
+                "risk_score",
+                "codes",
+                "prev_hash",
+                "entry_hash",
+            ]
+        )
+        with self._lock:
+            for entry in self.ledger.entries:
+                body = entry.get("body") if isinstance(entry.get("body"), dict) else {}
+                codes = ";".join(str(c) for c in (body.get("codes") or []))
+                writer.writerow(
+                    [
+                        entry.get("seq", ""),
+                        entry.get("timestamp", ""),
+                        _csv_cell(body.get("event", "")),
+                        _csv_cell(body.get("tx_id", "")),
+                        _csv_cell(body.get("agent_id", "")),
+                        _csv_cell(body.get("vendor_id", "")),
+                        _csv_cell(body.get("approver_id", "")),
+                        _csv_cell(body.get("amount_usd", "")),
+                        _csv_cell(body.get("currency", "")),
+                        _csv_cell(body.get("decision") or body.get("action") or ""),
+                        _csv_cell(body.get("risk_score", "")),
+                        _csv_cell(codes),
+                        _csv_cell(entry.get("prev_hash", "")),
+                        _csv_cell(entry.get("entry_hash", "")),
+                    ]
+                )
+        return buf.getvalue()
+
+    def get_transaction_proof(self, tx_id: str) -> dict[str, Any] | None:
+        """Return cryptographic ledger entries, pending status, and chain verification for one tx_id."""
+        target = _normalize_tx_id(tx_id)
+        if not target:
+            return None
+        with self._lock:
+            matches = [
+                entry
+                for entry in self.ledger.entries
+                if isinstance(entry.get("body"), dict)
+                and _normalize_tx_id(str(entry["body"].get("tx_id") or "")) == target
+            ]
+            if not matches:
+                return None
+            chain = self.ledger.verify_chain()
+            return {
+                "tx_id": target,
+                "pending_dual_approval": target in self._pending_approvals,
+                "pending_record": self._pending_approvals.get(target),
+                "entries": matches,
+                "chain_verification": chain.to_dict(),
+            }

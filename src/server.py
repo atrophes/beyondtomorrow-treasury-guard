@@ -6,7 +6,7 @@ import argparse
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .hash_chain import _canonical_json
 from .mcp_firewall import handle_mcp_request
@@ -216,7 +216,8 @@ _CONSOLE_HTML = """<!doctype html>
       <button onclick="evaluatePayload(true)">Dry-Run Simulation</button>
       <button onclick="runBatchDemo()">Run 4-Tx Batch</button>
       <button onclick="verifyChain()">Verify SHA-256 Chain</button>
-      <a href="/api/export/ledger.jsonl" download="treasury_guard_ledger.jsonl" style="color:var(--accent);font-size:12px;text-decoration:none;margin-left:auto;">Export JSONL Ledger</a>
+      <a href="/api/export/ledger.jsonl" download="treasury_guard_ledger.jsonl" style="color:var(--accent);font-size:12px;text-decoration:none;margin-left:auto;">Export JSONL</a>
+      <a href="/api/export/ledger.csv" download="treasury_guard_ledger.csv" style="color:var(--accent);font-size:12px;text-decoration:none;">Export CSV</a>
       <a href="/api/export/report.md" download="treasury_guard_report.md" style="color:var(--accent);font-size:12px;text-decoration:none;">Compliance Report (.md)</a>
     </div>
     <div id="verdictBox" class="verdict" style="display:none;"></div>
@@ -476,7 +477,7 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
             elif req_path == "/healthz":
-                self._send_json(200, {"ok": True, "version": "0.9.0", "entries": len(guard.ledger.entries)})
+                self._send_json(200, {"ok": True, "version": "0.10.0", "entries": len(guard.ledger.entries)})
             elif req_path == "/api/scenarios":
                 self._send_json(200, DEMO_SCENARIOS)
             elif req_path == "/api/vendors":
@@ -520,6 +521,23 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 if jsonl:
                     jsonl += "\n"
                 self._send_text(200, jsonl, "application/x-ndjson; charset=utf-8")
+            elif req_path == "/api/export/ledger.csv":
+                self._send_text(
+                    200,
+                    guard.export_ledger_csv(),
+                    "text/csv; charset=utf-8",
+                    'attachment; filename="treasury_guard_ledger.csv"',
+                )
+            elif req_path.startswith("/api/tx/"):
+                tx_id = unquote(req_path[len("/api/tx/"):]).strip()
+                if not tx_id or "/" in tx_id:
+                    self._send_json(400, {"error": "Invalid transaction id"})
+                    return
+                proof = guard.get_transaction_proof(tx_id)
+                if proof is None:
+                    self._send_json(404, {"error": f"Transaction {tx_id!r} not found in audit ledger"})
+                    return
+                self._send_json(200, proof)
             elif req_path == "/api/export/report.md":
                 self._send_text(
                     200,
