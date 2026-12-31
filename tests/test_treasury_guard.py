@@ -845,7 +845,11 @@ def test_http_security_headers_rejects_chunked_encoding_and_mcp_audit_summary() 
             assert r.headers.get("X-Content-Type-Options") == "nosniff"
             assert r.headers.get("X-Frame-Options") == "DENY"
             health = json.loads(r.read().decode("utf-8"))
-            assert health["version"] == "0.4.3"
+            assert health["version"] == "0.4.4"
+        with urllib.request.urlopen(f"{base}/api/rules") as r:
+            rules_data = json.loads(r.read().decode("utf-8"))
+            assert rules_data["count"] == 23
+            assert any(item["code"] == "TG-SMURF-001" for item in rules_data["rules"])
 
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         conn.request("POST", "/api/evaluate", body=b"2\r\n{}\r\n0\r\n\r\n", headers={"Transfer-Encoding": "chunked"})
@@ -918,3 +922,111 @@ def test_blocks_conflicting_total_anchors_greek_syria_homoglyphs_and_non_ascii_d
     assert auto1.decision == "ALLOW"
     assert auto2.decision == "ALLOW"
     assert auto1.tx_id != auto2.tx_id
+
+
+def test_blocks_hyphenated_iban_sanctions_agent_rotation_smurf_destination_split_and_invisible_tx_id() -> None:
+    guard = TreasuryGuard()
+
+    # 1. Hyphenated / IBAN:-prefixed sanctioned destination must still trigger TG-SAN-001
+    hyph_san = guard.evaluate(
+        _base_payload(
+            tx_id="tx-iban-hyph",
+            vendor_id="vnd-offshore-hyph",
+            vendor_name="Caspian Transit Ltd",
+            invoice_no="INV-HYPH-1",
+            jurisdiction="US",
+            destination_account="IBAN: IR-82-0540-1026-8002-0817-9090-02",
+        ),
+        now=10000.0,
+    )
+    assert hyph_san.decision == "BLOCK"
+    assert "TG-SAN-001" in {f.code for f in hyph_san.findings}
+
+    # 2. Case + Cyrillic homoglyph agent_id rotation must NOT reset 1h velocity / smurfing buckets
+    r1 = guard.evaluate(
+        _base_payload(tx_id="tx-arot-1", agent_id="ap-agent-rot", invoice_no="INV-AROT-1", amount="4500.00"),
+        now=10010.0,
+    )
+    r2 = guard.evaluate(
+        _base_payload(tx_id="tx-arot-2", agent_id="AP-AGENT-ROT", invoice_no="INV-AROT-2", amount="4500.00"),
+        now=10020.0,
+    )
+    r3 = guard.evaluate(
+        _base_payload(tx_id="tx-arot-3", agent_id="\u0430p-agent-rot", invoice_no="INV-AROT-3", amount="4500.00"),
+        now=10030.0,
+    )
+    assert r1.decision == "ALLOW"
+    assert r2.decision == "ALLOW"
+    assert r3.decision == "BLOCK"
+    assert {"TG-VEL-001", "TG-SMURF-001"}.issubset({f.code for f in r3.findings})
+
+    # 3. Splitting >$20k to the same destination_account across different vendor_ids & agents triggers TG-VEL-003
+    for idx, (aid, vid, vname, amt, dst) in enumerate(
+        (
+            ("split-agent-1", "vnd-split-a", "Split Alpha Co", "8000.00", "DE89370400440532013000"),
+            ("split-agent-2", "vnd-split-b", "Split Beta Co", "8000.00", "DE89-3704-0044-0532-0130-00"),
+        ),
+        start=1,
+    ):
+        hold = guard.evaluate(
+            _base_payload(
+                tx_id=f"tx-dsplit-{idx}",
+                agent_id=aid,
+                vendor_id=vid,
+                vendor_name=vname,
+                invoice_no=f"INV-DS-{idx}",
+                amount=amt,
+                destination_account=dst,
+                invoice_text=f"{vname}. Total due: ${float(amt):,.2f} USD.",
+            ),
+            now=10040.0 + idx,
+        )
+        assert hold.decision == "REQUIRE_DUAL_APPROVAL"
+        guard.approve_pending(f"tx-dsplit-{idx}", approver_id="cfo-split", action="APPROVE", now=10045.0 + idx)
+
+    d3 = guard.evaluate(
+        _base_payload(
+            tx_id="tx-dsplit-3",
+            agent_id="split-agent-3",
+            vendor_id="vnd-split-c",
+            vendor_name="Split Gamma Co",
+            invoice_no="INV-DS-3",
+            amount="5000.00",
+            destination_account="DE89 3704 0044 0532 0130 00",
+            invoice_text="Split Gamma Co. Total due: $5,000.00 USD.",
+        ),
+        now=10050.0,
+    )
+    assert d3.decision == "REQUIRE_DUAL_APPROVAL"
+    assert "TG-VEL-003" in {f.code for f in d3.findings}
+
+    # 4. Invisible char inside tx_id cannot evade TG-TX-001 idempotency and triggers TG-INJ-001
+    clean_tx = guard.evaluate(_base_payload(tx_id="tx-idem-clean", invoice_no="INV-IDEM-90"), now=10060.0)
+    assert clean_tx.decision == "ALLOW"
+    smuggled_tx = guard.evaluate(_base_payload(tx_id="tx-idem-clean\u200b", invoice_no="INV-IDEM-91"), now=10065.0)
+    assert smuggled_tx.decision == "BLOCK"
+    assert {"TG-TX-001", "TG-INJ-001"}.issubset({f.code for f in smuggled_tx.findings})
+
+    # 5. HTTP /api/ledger?limit=2 returns latest 2 entries cleanly
+    srv = create_server(host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        for idx in range(4):
+            req = urllib.request.Request(
+                f"{base}/api/evaluate",
+                data=json.dumps(_base_payload(tx_id=f"tx-lim-{idx}", invoice_no=f"INV-LIM-{idx}")).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req):
+                pass
+        with urllib.request.urlopen(f"{base}/api/ledger?limit=2") as r:
+            led = json.loads(r.read().decode("utf-8"))
+            assert len(led["entries"]) == 2
+            assert [e["seq"] for e in led["entries"]] == [3, 4]
+    finally:
+        srv.shutdown()
+        srv.server_close()

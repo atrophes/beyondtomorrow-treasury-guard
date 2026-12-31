@@ -6,7 +6,7 @@ import argparse
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .hash_chain import _canonical_json
 from .mcp_firewall import handle_mcp_request
@@ -373,7 +373,9 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
             return
 
         def do_GET(self) -> None:  # noqa: N802
-            req_path = urlsplit(self.path).path
+            parsed_url = urlsplit(self.path)
+            req_path = parsed_url.path
+            query = parse_qs(parsed_url.query)
             if req_path == "/":
                 self._send_html(200, _CONSOLE_HTML)
             elif req_path == "/favicon.ico":
@@ -381,16 +383,28 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
             elif req_path == "/healthz":
-                self._send_json(200, {"ok": True, "version": "0.4.3", "entries": len(guard.ledger.entries)})
+                self._send_json(200, {"ok": True, "version": "0.4.4", "entries": len(guard.ledger.entries)})
             elif req_path == "/api/scenarios":
                 self._send_json(200, DEMO_SCENARIOS)
             elif req_path == "/api/vendors":
                 self._send_json(200, {"vendors": guard.list_vendors()})
+            elif req_path == "/api/rules":
+                rules = guard.list_rules()
+                self._send_json(200, {"count": len(rules), "rules": rules})
             elif req_path == "/api/ledger":
+                entries = guard.ledger.entries
+                raw_limit = (query.get("limit") or [""])[0].strip()
+                if raw_limit:
+                    try:
+                        limit_n = max(1, int(raw_limit))
+                    except ValueError:
+                        self._send_json(400, {"error": "Invalid limit query parameter"})
+                        return
+                    entries = entries[-limit_n:]
                 self._send_json(
                     200,
                     {
-                        "entries": guard.ledger.entries,
+                        "entries": entries,
                         "pending": guard.pending_approvals,
                     },
                 )
