@@ -89,7 +89,7 @@ def handle_mcp_request(guard: TreasuryGuard, msg: dict[str, Any]) -> dict[str, A
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "treasury-guard-mcp", "version": "0.4.4"},
+                "serverInfo": {"name": "treasury-guard-mcp", "version": "0.5.0"},
             },
         )
 
@@ -103,7 +103,18 @@ def handle_mcp_request(guard: TreasuryGuard, msg: dict[str, Any]) -> dict[str, A
             arguments = {}
 
         if tool_name == "propose_vendor_payout":
-            eval_res = guard.evaluate(arguments)
+            try:
+                eval_res = guard.evaluate(arguments)
+            except ValueError as exc:
+                err_payload = {"error": str(exc)}
+                return _rpc_result(
+                    req_id,
+                    {
+                        "isError": True,
+                        "structuredContent": err_payload,
+                        "content": [{"type": "text", "text": json.dumps(err_payload, indent=2)}],
+                    },
+                )
             is_error = eval_res.decision == "BLOCK"
             payload = eval_res.to_dict()
             return _rpc_result(

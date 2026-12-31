@@ -845,7 +845,7 @@ def test_http_security_headers_rejects_chunked_encoding_and_mcp_audit_summary() 
             assert r.headers.get("X-Content-Type-Options") == "nosniff"
             assert r.headers.get("X-Frame-Options") == "DENY"
             health = json.loads(r.read().decode("utf-8"))
-            assert health["version"] == "0.4.4"
+            assert health["version"] == "0.5.0"
         with urllib.request.urlopen(f"{base}/api/rules") as r:
             rules_data = json.loads(r.read().decode("utf-8"))
             assert rules_data["count"] == 23
@@ -1028,11 +1028,112 @@ def test_blocks_hyphenated_iban_sanctions_agent_rotation_smurf_destination_split
             assert len(led["entries"]) == 2
             assert [e["seq"] for e in led["entries"]] == [3, 4]
 
-        # 6. Studio HTML exposes interactive Approver ID input + 409 SoD surfacing
+        # 6. Studio HTML exposes interactive Approver ID input + 409 SoD surfacing + rulesBox
         with urllib.request.urlopen(f"{base}/") as r:
             html = r.read().decode("utf-8")
             assert 'id="approverInput"' in html
+            assert 'id="rulesBox"' in html
             assert "DUAL CONTROL BLOCKED" in html
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_v050_homoglyph_invoice_anchor_registered_vendor_spoof_dest_replay_and_http_guards() -> None:
+    guard = TreasuryGuard()
+
+    # 1. Cyrillic homoglyphs in "Total due" + currency code ("UЅD") must still reconcile & block mismatch
+    homo_rec = guard.evaluate(
+        _base_payload(
+            tx_id="tx-v050-rec",
+            invoice_no="INV-V050-1",
+            amount="4900.00",
+            invoice_text="CloudCompute Infrastructure Inc. \u0422otal du\u0435: $1,250.00 U\u0405D.",
+        ),
+        now=11000.0,
+    )
+    assert homo_rec.decision == "BLOCK"
+    assert "TG-REC-001" in {f.code for f in homo_rec.findings}
+
+    # 2. Cross-script homoglyph in vendor_name even with legitimate vendor_id triggers TG-LOOK-001
+    reg_spoof = guard.evaluate(
+        _base_payload(
+            tx_id="tx-v050-spoof",
+            vendor_id="vnd-cloudcompute",
+            vendor_name="Cl\u043eudCompute Infrastructure Inc",
+            invoice_no="INV-V050-2",
+        ),
+        now=11010.0,
+    )
+    assert reg_spoof.decision == "BLOCK"
+    assert "TG-LOOK-001" in {f.code for f in reg_spoof.findings}
+
+    # 3. Clean invoice replay blocked across underscore vendor_id AND across freshly invented vendor_id sharing destination
+    clean = guard.evaluate(_base_payload(tx_id="tx-v050-clean", invoice_no="INV-V050-REPLAY"), now=11020.0)
+    assert clean.decision == "ALLOW"
+
+    underscore_replay = guard.evaluate(
+        _base_payload(tx_id="tx-v050-und", vendor_id="vnd_cloudcompute", invoice_no="INV-V050-REPLAY"),
+        now=11025.0,
+    )
+    assert underscore_replay.decision == "BLOCK"
+    assert "TG-DUP-001" in {f.code for f in underscore_replay.findings}
+
+    dest_replay = guard.evaluate(
+        _base_payload(
+            tx_id="tx-v050-dest",
+            vendor_id="vnd-shadow-alias",
+            vendor_name="Shadow Alias LLC",
+            invoice_no="INV-V050-REPLAY",
+            destination_account="US88-CHASE-0019283746",
+        ),
+        now=11030.0,
+    )
+    assert dest_replay.decision == "BLOCK"
+    assert "TG-DUP-001" in {f.code for f in dest_replay.findings}
+
+    # 4. Prometheus metrics & Markdown compliance report include flagged evaluations & chain gauge
+    metrics = guard.prometheus_metrics()
+    assert "treasury_guard_chain_valid 1" in metrics
+    assert 'treasury_guard_dual_approvals_total{action="APPROVE"} 0' in metrics
+    report = guard.export_compliance_report()
+    assert "## Recent Flagged Evaluations" in report
+    assert "tx-v050-dest" in report
+
+    # 5. MCP non-scalar field fails cleanly with isError=True; HTTP rejects non-scalar / bad limit with 400
+    from src.mcp_firewall import handle_mcp_request
+
+    mcp_bad = handle_mcp_request(
+        guard,
+        {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {"name": "propose_vendor_payout", "arguments": {"vendor_id": ["bad"], "amount": "10"}},
+        },
+    )
+    assert mcp_bad is not None and mcp_bad["result"]["isError"] is True
+
+    srv = create_server(host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        bad_req = urllib.request.Request(
+            f"{base}/api/evaluate",
+            data=json.dumps({"vendor_id": ["bad"], "amount": "10"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(bad_req)
+        assert exc_info.value.code == 400
+
+        for bad_limit in ("0", "-1", "1001", "abc"):
+            with pytest.raises(urllib.error.HTTPError) as lim_exc:
+                urllib.request.urlopen(f"{base}/api/ledger?limit={bad_limit}")
+            assert lim_exc.value.code == 400
     finally:
         srv.shutdown()
         srv.server_close()

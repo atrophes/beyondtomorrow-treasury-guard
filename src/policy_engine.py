@@ -192,11 +192,7 @@ def _collect_amount_matches(pattern: re.Pattern[str], invoice_text: str) -> list
     found: list[tuple[Decimal, str | None]] = []
     if not invoice_text:
         return found
-    normalized_text = (
-        invoice_text
-        if invoice_text.isascii()
-        else _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", invoice_text))
-    )
+    normalized_text = invoice_text if invoice_text.isascii() else _fold_text(invoice_text)
     for m in pattern.finditer(normalized_text):
         raw_num = (m.group("num1") or m.group("num2") or m.group("num3") or "").replace(",", "")
         if not raw_num:
@@ -289,8 +285,20 @@ def _normalize_invoice_no(invoice_no: str) -> str:
 
 
 def _normalize_vendor_id(vendor_id: str) -> str:
-    """Normalize vendor identifiers across invisible chars and homoglyphs for replay fingerprinting."""
-    return _fold_text(vendor_id).strip()
+    """Normalize vendor identifiers across punctuation, invisible chars, and homoglyphs."""
+    folded = _fold_text(vendor_id).strip()
+    alnum = re.sub(r"[^a-z0-9]", "", folded)
+    return alnum or folded
+
+
+def _coerce_scalar_text(payload: dict[str, Any], key: str, default: str = "") -> str:
+    """Require scalar string/numeric input for text policy fields, rejecting dicts/lists/bools."""
+    val = payload.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, (str, int, float)):
+        raise ValueError(f"field {key!r} must be a scalar string or number")
+    return str(val)
 
 
 def _normalize_agent_id(agent_id: str) -> str:
@@ -485,6 +493,7 @@ class TreasuryGuard:
         self.vendors: dict[str, ApprovedVendor] = {v.vendor_id: v for v in vendors}
         self.ledger = ledger or AuditLedger()
         self._seen_invoices: dict[str, str] = {}
+        self._seen_dest_invoices: dict[str, str] = {}
         self._seen_tx_ids: set[str] = set()
         self._spend_history: list[tuple[float, str, str, str, Decimal]] = []
         self._pending_approvals: dict[str, dict[str, Any]] = {}
@@ -605,23 +614,25 @@ class TreasuryGuard:
             return self._evaluate_locked(payload, now=now)
 
     def _evaluate_locked(self, payload: dict[str, Any], now: float | None = None) -> EvaluationResult:
+        if not isinstance(payload, dict):
+            raise ValueError("payout payload must be a JSON object")
         ts = float(now if now is not None else time.time())
-        raw_tx_id = str(payload.get("tx_id") or "")
+        raw_tx_id = _coerce_scalar_text(payload, "tx_id")
         tx_id = _normalize_tx_id(raw_tx_id)
         if not tx_id:
             self._auto_tx_seq += 1
             tx_id = f"tx-{int(ts * 1000)}-{self._auto_tx_seq}"
-        agent_id = str(payload.get("agent_id") or "unknown-agent").strip()
+        agent_id = (_coerce_scalar_text(payload, "agent_id", "unknown-agent") or "unknown-agent").strip()
         norm_agent_id = _normalize_agent_id(agent_id)
-        vendor_id = str(payload.get("vendor_id") or "").strip()
-        vendor_name = str(payload.get("vendor_name") or "").strip()
-        invoice_no = str(payload.get("invoice_no") or "").strip()
-        destination = str(payload.get("destination_account") or "").strip()
+        vendor_id = _coerce_scalar_text(payload, "vendor_id").strip()
+        vendor_name = _coerce_scalar_text(payload, "vendor_name").strip()
+        invoice_no = _coerce_scalar_text(payload, "invoice_no").strip()
+        destination = _coerce_scalar_text(payload, "destination_account").strip()
         norm_destination = _normalize_destination(destination)
-        jurisdiction = str(payload.get("jurisdiction") or "US").strip().upper()
-        currency = str(payload.get("currency") or "USD").strip().upper()
-        memo = str(payload.get("memo") or "")
-        invoice_text = str(payload.get("invoice_text") or "")
+        jurisdiction = (_coerce_scalar_text(payload, "jurisdiction", "US") or "US").strip().upper()
+        currency = (_coerce_scalar_text(payload, "currency", "USD") or "USD").strip().upper()
+        memo = _coerce_scalar_text(payload, "memo")
+        invoice_text = _coerce_scalar_text(payload, "invoice_text")
 
         findings: list[EvaluationFinding] = []
         seen_codes: set[str] = set()
@@ -682,14 +693,21 @@ class TreasuryGuard:
         for code, detail in _scan_text_for_smuggling(combined_text):
             self._record_finding(findings, seen_codes, code, "BLOCK", detail)
 
-        # 3. Duplicate invoice replay check (canonicalized per vendor to block amount/currency/format variants)
+        # 3. Duplicate invoice replay check (canonicalized per vendor and per destination account)
         canon_invoice = _normalize_invoice_no(invoice_no) if invoice_no else ""
+        dest_fingerprint = ""
         if canon_invoice:
             fingerprint = hashlib.sha256(
                 f"{_normalize_vendor_id(vendor_id)}|{canon_invoice}".encode("utf-8")
             ).hexdigest()
-            if fingerprint in self._seen_invoices:
-                prior_tx = self._seen_invoices[fingerprint]
+            if norm_destination:
+                dest_fingerprint = hashlib.sha256(
+                    f"{norm_destination}|{canon_invoice}".encode("utf-8")
+                ).hexdigest()
+            prior_tx = self._seen_invoices.get(fingerprint) or (
+                self._seen_dest_invoices.get(dest_fingerprint) if dest_fingerprint else None
+            )
+            if prior_tx:
                 self._record_finding(
                     findings,
                     seen_codes,
@@ -757,14 +775,23 @@ class TreasuryGuard:
                 f"Unregistered vendor_id {vendor_id!r}; requires dual approval",
             )
         else:
-            if vendor_name and _normalize_confusables(vendor_name) != _normalize_confusables(approved.legal_name):
-                self._record_finding(
-                    findings,
-                    seen_codes,
-                    "TG-VND-002",
-                    "BLOCK",
-                    f"Vendor name {vendor_name!r} does not match registered legal name {approved.legal_name!r} for {vendor_id}",
-                )
+            if vendor_name:
+                if _normalize_confusables(vendor_name) != _normalize_confusables(approved.legal_name):
+                    self._record_finding(
+                        findings,
+                        seen_codes,
+                        "TG-VND-002",
+                        "BLOCK",
+                        f"Vendor name {vendor_name!r} does not match registered legal name {approved.legal_name!r} for {vendor_id}",
+                    )
+                elif approved.legal_name.isascii() and not _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", vendor_name)).isascii():
+                    self._record_finding(
+                        findings,
+                        seen_codes,
+                        "TG-LOOK-001",
+                        "BLOCK",
+                        f"Vendor name {vendor_name!r} contains cross-script homoglyph characters for registered {vendor_id}",
+                    )
             if norm_destination != _normalize_destination(approved.destination_account):
                 self._record_finding(
                     findings,
@@ -808,6 +835,8 @@ class TreasuryGuard:
         self._seen_tx_ids.add(tx_id)
         if not has_block and fingerprint:
             self._seen_invoices[fingerprint] = tx_id
+            if dest_fingerprint:
+                self._seen_dest_invoices[dest_fingerprint] = tx_id
 
         return self._finalize(tx_id, agent_id, norm_agent_id, vendor_id, norm_destination, amount_usd, currency, findings, ts, not has_block)
 
@@ -951,6 +980,7 @@ class TreasuryGuard:
     def prometheus_metrics(self) -> str:
         """Render Prometheus exposition metrics for TreasuryGuard."""
         with self._lock:
+            chain = self.ledger.verify_chain()
             lines = [
                 "# HELP treasury_guard_evaluations_total Total payout evaluations by decision.",
                 "# TYPE treasury_guard_evaluations_total counter",
@@ -968,6 +998,17 @@ class TreasuryGuard:
                     "# HELP treasury_guard_pending_approvals Current payouts awaiting controller sign-off.",
                     "# TYPE treasury_guard_pending_approvals gauge",
                     f"treasury_guard_pending_approvals {len(self._pending_approvals)}",
+                    "# HELP treasury_guard_chain_valid Whether the SHA-256 audit hash chain passes full verification (1=valid, 0=tampered).",
+                    "# TYPE treasury_guard_chain_valid gauge",
+                    f"treasury_guard_chain_valid {1 if chain.valid else 0}",
+                    "# HELP treasury_guard_dual_approvals_total Dual-control controller decisions by action.",
+                    "# TYPE treasury_guard_dual_approvals_total counter",
+                ]
+            )
+            for action_name, count in sorted(self._dual_approval_counts.items()):
+                lines.append(f'treasury_guard_dual_approvals_total{{action="{action_name}"}} {count}')
+            lines.extend(
+                [
                     "# HELP treasury_guard_findings_total Deterministic guardrail matches by rule code.",
                     "# TYPE treasury_guard_findings_total counter",
                 ]
@@ -1001,6 +1042,9 @@ class TreasuryGuard:
 
     def export_compliance_report(self) -> str:
         """Render a concise Markdown compliance & audit summary."""
+        def _md_cell(val: Any) -> str:
+            return str(val).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
         with self._lock:
             snap = self.summary()
             entries = self.ledger.entries
@@ -1023,7 +1067,20 @@ class TreasuryGuard:
             lines.extend(["", "## Triggered Guardrail Codes", "| Rule Code | Hits |", "| :--- | ---: |"])
             if snap["findings"]:
                 for code, cnt in sorted(snap["findings"].items()):
-                    lines.append(f"| `{code}` | {cnt} |")
+                    lines.append(f"| `{_md_cell(code)}` | {cnt} |")
             else:
                 lines.append("| *(none)* | 0 |")
+            flagged = [
+                e for e in entries
+                if e.get("body", {}).get("event") == "evaluate"
+                and e.get("body", {}).get("decision") in ("BLOCK", "REQUIRE_DUAL_APPROVAL")
+            ][-10:]
+            if flagged:
+                lines.extend(["", "## Recent Flagged Evaluations", "| Seq | Tx ID | Vendor | USD | Decision | Rules |", "| ---: | :--- | :--- | ---: | :--- | :--- |"])
+                for item in reversed(flagged):
+                    b = item.get("body", {})
+                    codes = ", ".join(str(c) for c in (b.get("codes") or [])) or "none"
+                    lines.append(
+                        f"| {item.get('seq')} | `{_md_cell(b.get('tx_id', ''))}` | `{_md_cell(b.get('vendor_id', ''))}` | ${_md_cell(b.get('amount_usd', '0.00'))} | {_md_cell(b.get('decision', ''))} | `{_md_cell(codes)}` |"
+                    )
             return "\n".join(lines) + "\n"

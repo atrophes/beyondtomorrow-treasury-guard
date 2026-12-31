@@ -229,6 +229,7 @@ _CONSOLE_HTML = """<!doctype html>
     </div>
     <div id="pendingBox" style="margin-bottom:14px;"></div>
     <div id="vendorBox" style="margin-bottom:14px;"></div>
+    <div id="rulesBox" style="margin-bottom:14px;"></div>
     <div id="ledgerBox"></div>
   </section>
 </main>
@@ -238,12 +239,17 @@ function esc(v) {
   return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 async function init() {
-  const [res, vRes] = await Promise.all([fetch('/api/scenarios'), fetch('/api/vendors')]);
+  const [res, vRes, rRes] = await Promise.all([fetch('/api/scenarios'), fetch('/api/vendors'), fetch('/api/rules')]);
   SCENARIOS = await res.json();
   const vData = await vRes.json();
+  const rData = await rRes.json();
   const vBox = document.getElementById('vendorBox');
   if (vBox && Array.isArray(vData.vendors)) {
     vBox.innerHTML = '<div style="font-size:12px;color:#cbd5f5;margin-bottom:6px;"><b>Approved Vendor Registry</b></div>' + vData.vendors.map(v => `<div class="ledger-item"><b>${esc(v.legal_name)}</b> <span class="mono">(${esc(v.vendor_id)} &bull; ${esc(v.jurisdiction)} &bull; auto &le;$${esc(v.max_auto_usd)})</span><div class="mono">${esc(v.destination_account)}</div></div>`).join('');
+  }
+  const rBox = document.getElementById('rulesBox');
+  if (rBox && Array.isArray(rData.rules)) {
+    rBox.innerHTML = `<details><summary style="cursor:pointer;font-size:12px;color:#cbd5f5;font-weight:600;">Active Deterministic Controls (${esc(rData.count)})</summary><div style="margin-top:6px;">` + rData.rules.map(rule => `<div class="ledger-item"><span class="badge ${esc(rule.severity === 'BLOCK' ? 'BLOCK' : 'REQUIRE_DUAL_APPROVAL')}">${esc(rule.severity)}</span> <b>${esc(rule.code)}</b> &mdash; ${esc(rule.description)}</div>`).join('') + '</div></details>';
   }
   const wrap = document.getElementById('scenarioButtons');
   for (const [key, item] of Object.entries(SCENARIOS)) {
@@ -388,10 +394,16 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def do_GET(self) -> None:  # noqa: N802
+        def _parse_request_target(self) -> tuple[str, dict[str, list[str]]]:
             parsed_url = urlsplit(self.path)
-            req_path = parsed_url.path
-            query = parse_qs(parsed_url.query)
+            return parsed_url.path, parse_qs(parsed_url.query)
+
+        def do_GET(self) -> None:  # noqa: N802
+            try:
+                req_path, query = self._parse_request_target()
+            except ValueError:
+                self._send_json(400, {"error": "Malformed request URL"})
+                return
             if req_path == "/":
                 self._send_html(200, _CONSOLE_HTML)
             elif req_path == "/favicon.ico":
@@ -399,7 +411,7 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
             elif req_path == "/healthz":
-                self._send_json(200, {"ok": True, "version": "0.4.4", "entries": len(guard.ledger.entries)})
+                self._send_json(200, {"ok": True, "version": "0.5.0", "entries": len(guard.ledger.entries)})
             elif req_path == "/api/scenarios":
                 self._send_json(200, DEMO_SCENARIOS)
             elif req_path == "/api/vendors":
@@ -412,9 +424,12 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 raw_limit = (query.get("limit") or [""])[0].strip()
                 if raw_limit:
                     try:
-                        limit_n = max(1, int(raw_limit))
+                        limit_n = int(raw_limit)
                     except ValueError:
                         self._send_json(400, {"error": "Invalid limit query parameter"})
+                        return
+                    if limit_n <= 0 or limit_n > 1000:
+                        self._send_json(400, {"error": "Invalid limit query parameter (must be 1..1000)"})
                         return
                     entries = entries[-limit_n:]
                 self._send_json(
@@ -447,7 +462,7 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802
             try:
-                req_path = urlsplit(self.path).path
+                req_path, _ = self._parse_request_target()
                 payload = self._read_json()
                 if req_path == "/api/evaluate":
                     result = guard.evaluate(payload)
