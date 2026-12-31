@@ -33,6 +33,27 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "simulate_vendor_payout",
+        "description": "Run a side-effect-free dry-run TreasuryGuard policy check without mutating the ledger, velocity counters, or approval queue.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["vendor_id", "vendor_name", "invoice_no", "amount", "currency", "destination_account"],
+            "properties": {
+                "tx_id": {"type": "string"},
+                "agent_id": {"type": "string"},
+                "vendor_id": {"type": "string"},
+                "vendor_name": {"type": "string"},
+                "invoice_no": {"type": "string"},
+                "amount": {"type": ["string", "number"]},
+                "currency": {"type": "string"},
+                "destination_account": {"type": "string"},
+                "jurisdiction": {"type": "string"},
+                "memo": {"type": "string"},
+                "invoice_text": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "list_pending_approvals",
         "description": "List payouts currently held for CFO/Controller dual approval.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -89,7 +110,7 @@ def handle_mcp_request(guard: TreasuryGuard, msg: dict[str, Any]) -> dict[str, A
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "treasury-guard-mcp", "version": "0.6.0"},
+                "serverInfo": {"name": "treasury-guard-mcp", "version": "0.7.0"},
             },
         )
 
@@ -102,9 +123,9 @@ def handle_mcp_request(guard: TreasuryGuard, msg: dict[str, Any]) -> dict[str, A
         if not isinstance(arguments, dict):
             arguments = {}
 
-        if tool_name == "propose_vendor_payout":
+        if tool_name in ("propose_vendor_payout", "simulate_vendor_payout"):
             try:
-                eval_res = guard.evaluate(arguments)
+                eval_res = guard.simulate(arguments) if tool_name == "simulate_vendor_payout" else guard.evaluate(arguments)
             except ValueError as exc:
                 err_payload = {"error": str(exc)}
                 return _rpc_result(
@@ -117,6 +138,8 @@ def handle_mcp_request(guard: TreasuryGuard, msg: dict[str, Any]) -> dict[str, A
                 )
             is_error = eval_res.decision == "BLOCK"
             payload = eval_res.to_dict()
+            if tool_name == "simulate_vendor_payout":
+                payload["dry_run"] = True
             return _rpc_result(
                 req_id,
                 {

@@ -212,7 +212,8 @@ _CONSOLE_HTML = """<!doctype html>
     <div id="scenarioButtons" class="scenarios"></div>
     <textarea id="payloadBox"></textarea>
     <div style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-      <button class="primary" onclick="evaluatePayload()">Evaluate Payout Policy</button>
+      <button class="primary" onclick="evaluatePayload(false)">Evaluate Payout Policy</button>
+      <button onclick="evaluatePayload(true)">Dry-Run Simulation</button>
       <button onclick="verifyChain()">Verify SHA-256 Chain</button>
       <a href="/api/export/ledger.jsonl" download="treasury_guard_ledger.jsonl" style="color:var(--accent);font-size:12px;text-decoration:none;margin-left:auto;">Export JSONL Ledger</a>
       <a href="/api/export/report.md" download="treasury_guard_report.md" style="color:var(--accent);font-size:12px;text-decoration:none;">Compliance Report (.md)</a>
@@ -266,9 +267,10 @@ async function init() {
   if (first) document.getElementById('payloadBox').value = JSON.stringify(first.payload, null, 2);
   await refreshLedger();
 }
-async function evaluatePayload() {
+async function evaluatePayload(dryRun = false) {
   const raw = document.getElementById('payloadBox').value;
-  const res = await fetch('/api/evaluate', { method:'POST', headers:{'Content-Type':'application/json'}, body:raw });
+  const endpoint = dryRun ? '/api/simulate' : '/api/evaluate';
+  const res = await fetch(endpoint, { method:'POST', headers:{'Content-Type':'application/json'}, body:raw });
   const data = await res.json();
   const box = document.getElementById('verdictBox');
   box.style.display = 'block';
@@ -277,8 +279,12 @@ async function evaluatePayload() {
     return;
   }
   const findingsHtml = (data.findings || []).map(f => `<li><b>${esc(f.code)}</b> [${esc(f.severity)}]: ${esc(f.detail)}</li>`).join('') || '<li>All deterministic policy &amp; reconciliation checks passed.</li>';
-  box.innerHTML = `<div><span class="badge ${esc(data.decision)}">${esc(data.decision)}</span> &nbsp; Risk Score: <b>${esc(data.risk_score)}/100</b> &nbsp; USD: <b>$${esc(data.amount_usd)}</b></div><ul class="findings">${findingsHtml}</ul><div class="mono" style="margin-top:8px;">seq #${esc(data.ledger_seq)} &bull; sha256=${esc(data.entry_hash)}</div>`;
-  await refreshLedger();
+  const modePill = data.dry_run ? `<span class="pill" style="padding:2px 8px;margin-right:6px;">DRY-RUN</span>` : '';
+  const chainLine = data.dry_run
+    ? `<div class="mono" style="margin-top:8px;">dry-run simulation &bull; ledger untouched</div>`
+    : `<div class="mono" style="margin-top:8px;">seq #${esc(data.ledger_seq)} &bull; sha256=${esc(data.entry_hash)}</div>`;
+  box.innerHTML = `<div>${modePill}<span class="badge ${esc(data.decision)}">${esc(data.decision)}</span> &nbsp; Risk Score: <b>${esc(data.risk_score)}/100</b> &nbsp; USD: <b>$${esc(data.amount_usd)}</b></div><ul class="findings">${findingsHtml}</ul>${chainLine}`;
+  if (!data.dry_run) await refreshLedger();
 }
 async function approveTx(txId, action) {
   const approverInput = document.getElementById('approverInput');
@@ -415,7 +421,7 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
             elif req_path == "/healthz":
-                self._send_json(200, {"ok": True, "version": "0.6.0", "entries": len(guard.ledger.entries)})
+                self._send_json(200, {"ok": True, "version": "0.7.0", "entries": len(guard.ledger.entries)})
             elif req_path == "/api/scenarios":
                 self._send_json(200, DEMO_SCENARIOS)
             elif req_path == "/api/vendors":
@@ -471,6 +477,11 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 if req_path == "/api/evaluate":
                     result = guard.evaluate(payload)
                     self._send_json(200, result.to_dict())
+                elif req_path == "/api/simulate":
+                    result = guard.simulate(payload)
+                    data = result.to_dict()
+                    data["dry_run"] = True
+                    self._send_json(200, data)
                 elif req_path == "/api/approve":
                     res = guard.approve_pending(
                         tx_id=_coerce_scalar_text(payload, "tx_id"),

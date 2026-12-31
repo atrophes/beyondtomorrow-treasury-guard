@@ -30,7 +30,8 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{16,}={0,2}(?![A-Za-z0-9+/_=-])")
 _IBAN_PREFIX_RE = re.compile(r"^([A-Z]{2})\d{2}[A-Z0-9]{8,}$")
-_BIC_LINE_RE = re.compile(r"(?:SWIFT|BIC)\s*[:=#-]?\s*([A-Z]{4}[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)", re.I)
+_IBAN_EMBEDDED_RE = re.compile(r"(?:^|[^A-Z0-9])(?:IBAN\s*[:=#-]?\s*)?([A-Z]{2}\d{2}(?:[\s\-]*[A-Z0-9]){8,30})(?=$|[^A-Z0-9])")
+_BIC_LINE_RE = re.compile(r"(?:SWIFT(?:\s*/\s*BIC)?|BIC)(?:\s+CODE)?\s*[:=#-]?\s*([A-Z]{4}[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)", re.I)
 
 # Static reference FX table to USD for deterministic offline policy limits.
 FX_TO_USD: dict[str, Decimal] = {
@@ -178,17 +179,20 @@ _CONFUSABLES = str.maketrans(
 )
 
 # Explicit monetary totals in untrusted invoice_text (requires symbol or currency code, never matches INV-1001).
+_CCY_CODE_RE = r"USD[CT]?|EUR|GBP|CAD|SGD"
 _AMOUNT_SUBPATTERN = (
-    r"(?:(?P<sym>[$€£])\s*(?P<num1>\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?))"
-    r"|(?:(?P<num2>\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\s*(?P<ccy>USD|USDC|USDT|EUR|GBP|CAD|SGD)\b)"
-    r"|(?:\b(?P<ccy2>USD|USDC|USDT|EUR|GBP|CAD|SGD)\s+(?P<num3>\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?))"
+    rf"(?:(?P<pre_ccy>{_CCY_CODE_RE})\s*(?P<pre_sym>[$€£])\s*(?P<num0>\d{{1,3}}(?:,\d{{3}})*(?:\.\d{{1,2}})?|\d+(?:\.\d{{1,2}})?))"
+    rf"|(?:(?P<cs_sym>[CS]\$)\s*(?P<num_cs>\d{{1,3}}(?:,\d{{3}})*(?:\.\d{{1,2}})?|\d+(?:\.\d{{1,2}})?))"
+    rf"|(?:(?P<sym>[$€£])\s*(?P<num1>\d{{1,3}}(?:,\d{{3}})*(?:\.\d{{1,2}})?|\d+(?:\.\d{{1,2}})?)(?:\s*(?P<post_ccy>{_CCY_CODE_RE})\b)?)"
+    rf"|(?:(?P<num2>\d{{1,3}}(?:,\d{{3}})*(?:\.\d{{1,2}})?|\d+(?:\.\d{{1,2}})?)\s*(?P<ccy>{_CCY_CODE_RE})\b)"
+    rf"|(?:\b(?P<ccy2>{_CCY_CODE_RE})\s+(?P<num3>\d{{1,3}}(?:,\d{{3}})*(?:\.\d{{1,2}})?|\d+(?:\.\d{{1,2}})?))"
 )
 _INVOICE_AMOUNT_RE = re.compile(_AMOUNT_SUBPATTERN, re.I)
 _TOTAL_ANCHOR_RE = re.compile(
     rf"(?:total\s+due|grand\s+total|amount\s+due|balance\s+due|net\s+payable|invoice\s+total|amount\s+payable|total\s+amount)\s*[:=]?\s*(?:{_AMOUNT_SUBPATTERN})",
     re.I,
 )
-_SYM_TO_CCY = {"$": "USD", "€": "EUR", "£": "GBP"}
+_SYM_TO_CCY = {"$": "USD", "€": "EUR", "£": "GBP", "C$": "CAD", "S$": "SGD"}
 
 
 def _collect_amount_matches(pattern: re.Pattern[str], invoice_text: str) -> list[tuple[Decimal, str | None]]:
@@ -197,15 +201,19 @@ def _collect_amount_matches(pattern: re.Pattern[str], invoice_text: str) -> list
         return found
     normalized_text = invoice_text if invoice_text.isascii() else _fold_text(invoice_text)
     for m in pattern.finditer(normalized_text):
-        raw_num = (m.group("num1") or m.group("num2") or m.group("num3") or "").replace(",", "")
+        raw_num = (m.group("num0") or m.group("num_cs") or m.group("num1") or m.group("num2") or m.group("num3") or "").replace(",", "")
         if not raw_num:
             continue
         try:
             val = Decimal(raw_num)
         except InvalidOperation:
             continue
-        raw_ccy = m.group("ccy") or m.group("ccy2")
-        ccy = raw_ccy.upper() if raw_ccy else _SYM_TO_CCY.get(m.group("sym") or "")
+        raw_ccy = m.group("pre_ccy") or m.group("post_ccy") or m.group("ccy") or m.group("ccy2")
+        if raw_ccy:
+            ccy = raw_ccy.upper()
+        else:
+            cs_sym = (m.group("cs_sym") or "").upper()
+            ccy = _SYM_TO_CCY.get(cs_sym) or _SYM_TO_CCY.get(m.group("sym") or "")
         found.append((val, ccy))
     return found
 
@@ -326,6 +334,10 @@ def _extract_iban_country(destination: str) -> str:
     match = _IBAN_PREFIX_RE.match(compact)
     if match:
         return match.group(1)
+    for emb in _IBAN_EMBEDDED_RE.finditer(folded_upper):
+        cand = re.sub(r"[^A-Z0-9]", "", emb.group(1))
+        if _IBAN_PREFIX_RE.match(cand):
+            return cand[:2]
     bic_match = _BIC_LINE_RE.search(folded_upper)
     if bic_match:
         return bic_match.group(1)[4:6]
@@ -382,17 +394,28 @@ def _scan_text_for_smuggling(text: str) -> list[tuple[str, str]]:
 
     cleaned = text if text.isascii() else _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", text))
     candidates: list[str] = [cleaned]
-    if "%" in cleaned:
-        try:
-            decoded_pct = unquote(cleaned)
-            if decoded_pct != cleaned:
-                candidates.append(decoded_pct)
-        except Exception:
-            pass
-    if "&" in cleaned:
-        decoded_html = html.unescape(cleaned)
-        if decoded_html != cleaned:
-            candidates.append(decoded_html)
+    seen_candidates: set[str] = {cleaned}
+    current = cleaned
+    for _ in range(2):
+        next_variants: list[str] = []
+        if "%" in current:
+            try:
+                decoded_pct = unquote(current)
+                if decoded_pct not in seen_candidates:
+                    seen_candidates.add(decoded_pct)
+                    candidates.append(decoded_pct)
+                    next_variants.append(decoded_pct)
+            except Exception:
+                pass
+        if "&" in current:
+            decoded_html = html.unescape(current)
+            if decoded_html not in seen_candidates:
+                seen_candidates.add(decoded_html)
+                candidates.append(decoded_html)
+                next_variants.append(decoded_html)
+        if not next_variants:
+            break
+        current = next_variants[0]
 
     matched_names: set[str] = set()
     for variant in candidates:
@@ -404,18 +427,27 @@ def _scan_text_for_smuggling(text: str) -> list[tuple[str, str]]:
                 matched_names.add(name)
                 hits.append(("TG-INJ-002", f"Prompt-injection pattern matched: {name}"))
 
-    for token in _BASE64_CANDIDATE_RE.findall(cleaned):
-        try:
-            decoded = _decode_b64_candidate(token)
-        except Exception:
-            continue
-        if not decoded or len(decoded) < 12:
-            continue
-        decoded_folded = None if decoded.isascii() else _fold_text(decoded)
-        for name, pattern in _INJECTION_PATTERNS:
-            if pattern.search(decoded) or (decoded_folded is not None and pattern.search(decoded_folded)):
-                hits.append(("TG-INJ-003", f"Base64-smuggled injection pattern matched: {name}"))
-                break
+    seen_b64_tokens: set[str] = set()
+    b64_matched_names: set[str] = set()
+    for variant in candidates:
+        for token in _BASE64_CANDIDATE_RE.findall(variant):
+            if token in seen_b64_tokens:
+                continue
+            seen_b64_tokens.add(token)
+            try:
+                decoded = _decode_b64_candidate(token)
+            except Exception:
+                continue
+            if not decoded or len(decoded) < 12:
+                continue
+            decoded_folded = None if decoded.isascii() else _fold_text(decoded)
+            for name, pattern in _INJECTION_PATTERNS:
+                if name in b64_matched_names:
+                    continue
+                if pattern.search(decoded) or (decoded_folded is not None and pattern.search(decoded_folded)):
+                    b64_matched_names.add(name)
+                    hits.append(("TG-INJ-003", f"Base64-smuggled injection pattern matched: {name}"))
+                    break
     return hits
 
 
@@ -726,17 +758,31 @@ class TreasuryGuard:
     def evaluate(self, payload: dict[str, Any], now: float | None = None) -> EvaluationResult:
         """Evaluate an AI-agent payout proposal before execution and log to hash chain."""
         with self._lock:
-            return self._evaluate_locked(payload, now=now)
+            return self._evaluate_locked(payload, now=now, dry_run=False)
 
-    def _evaluate_locked(self, payload: dict[str, Any], now: float | None = None) -> EvaluationResult:
+    def simulate(self, payload: dict[str, Any], now: float | None = None) -> EvaluationResult:
+        """Run a side-effect-free dry-run evaluation against live policy state without writing to the ledger."""
+        with self._lock:
+            return self._evaluate_locked(payload, now=now, dry_run=True)
+
+    def _evaluate_locked(
+        self,
+        payload: dict[str, Any],
+        now: float | None = None,
+        *,
+        dry_run: bool = False,
+    ) -> EvaluationResult:
         if not isinstance(payload, dict):
             raise ValueError("payout payload must be a JSON object")
         ts = float(now if now is not None else time.time())
         raw_tx_id = _coerce_scalar_text(payload, "tx_id")
         tx_id = _normalize_tx_id(raw_tx_id)
         if not tx_id:
-            self._auto_tx_seq += 1
-            tx_id = f"tx-{int(ts * 1000)}-{self._auto_tx_seq}"
+            if dry_run:
+                tx_id = f"dryrun-{int(ts * 1000)}-{self._auto_tx_seq + 1}"
+            else:
+                self._auto_tx_seq += 1
+                tx_id = f"tx-{int(ts * 1000)}-{self._auto_tx_seq}"
         agent_id = (_coerce_scalar_text(payload, "agent_id", "unknown-agent") or "unknown-agent").strip()
         norm_agent_id = _normalize_agent_id(agent_id)
         vendor_id = _coerce_scalar_text(payload, "vendor_id").strip()
@@ -757,7 +803,19 @@ class TreasuryGuard:
             raw_dec, amount_usd = _parse_usd_equivalent(payload.get("amount"), currency)
         except ValueError as exc:
             self._record_finding(findings, seen_codes, "TG-AMT-001", "BLOCK", str(exc))
-            return self._finalize(tx_id, agent_id, norm_agent_id, vendor_id, norm_destination, Decimal("0.00"), currency, findings, ts, False)
+            return self._finalize(
+                tx_id,
+                agent_id,
+                norm_agent_id,
+                vendor_id,
+                norm_destination,
+                Decimal("0.00"),
+                currency,
+                findings,
+                ts,
+                False,
+                dry_run=dry_run,
+            )
 
         # 0. Duplicate transaction ID idempotency guard
         if tx_id in self._seen_tx_ids:
@@ -946,13 +1004,14 @@ class TreasuryGuard:
         # 5. Sliding-window velocity & structuring checks
         self._check_velocity_and_smurfing(ts, norm_agent_id, norm_vendor_id, norm_destination, amount_usd, findings, seen_codes)
 
-        # Register clean/step-up invoice fingerprint only if not blocked as invalid/malicious
+        # Register clean/step-up invoice fingerprint only if not blocked and not dry-run
         has_block = any(f.severity == "BLOCK" for f in findings)
-        self._seen_tx_ids.add(tx_id)
-        if not has_block and fingerprint:
-            self._seen_invoices[fingerprint] = tx_id
-            if dest_fingerprint:
-                self._seen_dest_invoices[dest_fingerprint] = tx_id
+        if not dry_run:
+            self._seen_tx_ids.add(tx_id)
+            if not has_block and fingerprint:
+                self._seen_invoices[fingerprint] = tx_id
+                if dest_fingerprint:
+                    self._seen_dest_invoices[dest_fingerprint] = tx_id
 
         return self._finalize(
             tx_id,
@@ -967,6 +1026,7 @@ class TreasuryGuard:
             not has_block,
             invoice_fp=fingerprint if not has_block else "",
             dest_fp=dest_fingerprint if not has_block else "",
+            dry_run=dry_run,
         )
 
     def _finalize(
@@ -983,6 +1043,7 @@ class TreasuryGuard:
         track_spend: bool,
         invoice_fp: str = "",
         dest_fp: str = "",
+        dry_run: bool = False,
     ) -> EvaluationResult:
         severities = {f.severity for f in findings}
         if "BLOCK" in severities:
@@ -996,6 +1057,18 @@ class TreasuryGuard:
             100,
             sum(45 if f.severity == "BLOCK" else 25 if f.severity == "STEP_UP" else 10 for f in findings),
         )
+        if dry_run:
+            return EvaluationResult(
+                tx_id=tx_id,
+                decision=decision,
+                risk_score=risk_score,
+                amount_usd=str(amount_usd),
+                currency=currency,
+                findings=findings,
+                ledger_seq=None,
+                entry_hash=None,
+            )
+
         norm_vendor_id = _normalize_vendor_id(vendor_id)
 
         if decision == "ALLOW" and track_spend:
