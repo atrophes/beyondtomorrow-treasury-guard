@@ -1027,6 +1027,12 @@ def test_blocks_hyphenated_iban_sanctions_agent_rotation_smurf_destination_split
             led = json.loads(r.read().decode("utf-8"))
             assert len(led["entries"]) == 2
             assert [e["seq"] for e in led["entries"]] == [3, 4]
+
+        # 6. Studio HTML exposes interactive Approver ID input + 409 SoD surfacing
+        with urllib.request.urlopen(f"{base}/") as r:
+            html = r.read().decode("utf-8")
+            assert 'id="approverInput"' in html
+            assert "DUAL CONTROL BLOCKED" in html
     finally:
         srv.shutdown()
         srv.server_close()

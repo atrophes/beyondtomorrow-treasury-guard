@@ -32,7 +32,7 @@ TreasuryGuard sits **in front of the payment execution tool** as a pure determin
    - Every evaluation and CFO/Controller sign-off binds `seq`, `prev_hash`, `timestamp`, and canonical JSON payload into an append-only SHA-256 chain.
    - `verify_chain()` immediately detects any post-hoc log tampering or sequence modification; exportable via `GET /api/export/ledger.jsonl` and `GET /api/export/report.md`.
 4. **Zero-Dependency Local Studio (`src/server.py`):**
-   - XSS-escaped web console (`http://127.0.0.1:8787`) with 8 one-click adversarial scenarios, Approved Vendor Registry drawer, live KPI strip, dual-approval queue, JSONL ledger (`GET /api/ledger?limit=N`) & Markdown compliance report export, rule catalog (`GET /api/rules`), Prometheus `/metrics`, `GET /api/vendors`, and instant cryptographic chain verification.
+   - XSS-escaped web console (`http://127.0.0.1:8787`) with 8 one-click adversarial scenarios, Approved Vendor Registry drawer, live KPI strip, dual-approval queue with configurable `Approver ID` (demonstrating live `HTTP 409` Maker-Checker SoD enforcement), JSONL ledger (`GET /api/ledger?limit=N`) & Markdown compliance report export, rule catalog (`GET /api/rules`), Prometheus `/metrics`, `GET /api/vendors`, and instant cryptographic chain verification (`assets/desktop-studio.png`, `assets/mobile-studio.png`).
 
 ## Quickstart
 

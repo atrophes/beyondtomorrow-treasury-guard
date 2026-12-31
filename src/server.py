@@ -220,7 +220,13 @@ _CONSOLE_HTML = """<!doctype html>
     <div id="verdictBox" class="verdict" style="display:none;"></div>
   </section>
   <section class="card">
-    <h2>2. Dual-Control Queue &amp; Cryptographic Ledger</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+      <h2 style="margin:0;">2. Dual-Control Queue &amp; Cryptographic Ledger</h2>
+      <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;">
+        Approver ID:
+        <input id="approverInput" value="cfo-console" style="background:#090d1a;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px;width:128px;" />
+      </label>
+    </div>
     <div id="pendingBox" style="margin-bottom:14px;"></div>
     <div id="vendorBox" style="margin-bottom:14px;"></div>
     <div id="ledgerBox"></div>
@@ -269,7 +275,17 @@ async function evaluatePayload() {
   await refreshLedger();
 }
 async function approveTx(txId, action) {
-  await fetch('/api/approve', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ tx_id: txId, approver_id: 'cfo-console', action }) });
+  const approverInput = document.getElementById('approverInput');
+  const approverId = (approverInput && approverInput.value.trim()) || 'cfo-console';
+  const res = await fetch('/api/approve', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ tx_id: txId, approver_id: approverId, action }) });
+  const data = await res.json();
+  const box = document.getElementById('verdictBox');
+  box.style.display = 'block';
+  if (!res.ok) {
+    box.innerHTML = `<span class="badge BLOCK">DUAL CONTROL BLOCKED (${esc(res.status)})</span> ${esc(data.error || 'Approval rejected')}`;
+  } else {
+    box.innerHTML = `<div><span class="badge ${esc(data.action === 'APPROVE' ? 'ALLOW' : 'BLOCK')}">${esc(data.action)}</span> &nbsp; tx=<b>${esc(data.tx_id)}</b> &nbsp; approver=<b>${esc(data.approver_id)}</b></div><div class="mono" style="margin-top:8px;">seq #${esc(data.ledger_seq)} &bull; sha256=${esc(data.entry_hash)}</div>`;
+  }
   await refreshLedger();
 }
 async function verifyChain() {
