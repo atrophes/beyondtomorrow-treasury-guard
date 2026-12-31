@@ -202,7 +202,7 @@ _CONSOLE_HTML = """<!doctype html>
 </header>
 <section class="kpi-strip">
   <div class="kpi"><div class="k-label">Evaluated</div><div id="kpiEval" class="k-val">0</div></div>
-  <div class="kpi"><div class="k-label">Blocked Volume Saved</div><div id="kpiBlockedUsd" class="k-val">$0.00</div></div>
+  <div class="kpi"><div class="k-label">Blocked Volume Saved</div><div id="kpiBlockedUsd" class="k-val">$0.00</div><div id="kpiRejectedSub" class="mono" style="margin-top:3px;">Controller rejected: $0.00</div></div>
   <div class="kpi"><div class="k-label">Pending Dual Control</div><div id="kpiPending" class="k-val">0</div></div>
   <div class="kpi"><div class="k-label">Hash-Chain Entries</div><div id="kpiEntries" class="k-val">0</div></div>
 </section>
@@ -223,10 +223,21 @@ _CONSOLE_HTML = """<!doctype html>
   <section class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
       <h2 style="margin:0;">2. Dual-Control Queue &amp; Cryptographic Ledger</h2>
-      <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;">
-        Approver ID:
-        <input id="approverInput" value="cfo-console" style="background:#090d1a;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px;width:128px;" />
-      </label>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;">
+          Filter:
+          <select id="ledgerFilter" onchange="refreshLedger()" style="background:#090d1a;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px;">
+            <option value="">All Decisions</option>
+            <option value="BLOCK">BLOCK</option>
+            <option value="REQUIRE_DUAL_APPROVAL">REQUIRE_DUAL_APPROVAL</option>
+            <option value="ALLOW">ALLOW</option>
+          </select>
+        </label>
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;">
+          Approver ID:
+          <input id="approverInput" value="cfo-console" style="background:#090d1a;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px;width:128px;" />
+        </label>
+      </div>
     </div>
     <div id="pendingBox" style="margin-bottom:14px;"></div>
     <div id="vendorBox" style="margin-bottom:14px;"></div>
@@ -308,11 +319,16 @@ async function verifyChain() {
   el.style.borderColor = v.valid ? '#22c55e' : '#ef4444';
 }
 async function refreshLedger() {
-  const [res, sumRes] = await Promise.all([fetch('/api/ledger'), fetch('/api/summary')]);
+  const filterEl = document.getElementById('ledgerFilter');
+  const decision = filterEl ? filterEl.value : '';
+  const ledgerUrl = decision ? `/api/ledger?decision=${encodeURIComponent(decision)}&limit=20` : '/api/ledger?limit=20';
+  const [res, sumRes] = await Promise.all([fetch(ledgerUrl), fetch('/api/summary')]);
   const data = await res.json();
   const summary = await sumRes.json();
   document.getElementById('kpiEval').textContent = String(summary.evaluations_total ?? 0);
   document.getElementById('kpiBlockedUsd').textContent = '$' + String(summary.blocked_usd_total ?? '0.00');
+  const rejEl = document.getElementById('kpiRejectedSub');
+  if (rejEl) rejEl.textContent = 'Controller rejected: $' + String(summary.rejected_usd_total ?? '0.00');
   document.getElementById('kpiPending').textContent = String(summary.pending_count ?? 0);
   document.getElementById('kpiEntries').textContent = String(summary.chain_entries ?? 0);
 
@@ -346,14 +362,17 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
             for header_name, header_val in SECURITY_HEADERS:
                 self.send_header(header_name, header_val)
 
-        def _send_json(self, code: int, data: Any) -> None:
+        def _send_json(self, code: int, data: Any, *, close_conn: bool = False) -> None:
             raw = json.dumps(data, indent=2).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self._write_security_headers()
+            if close_conn:
+                self.send_header("Connection", "close")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
-            self.wfile.write(raw)
+            if self.command != "HEAD":
+                self.wfile.write(raw)
 
         def _send_html(self, code: int, html: str) -> None:
             raw = html.encode("utf-8")
@@ -363,7 +382,8 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
             self._write_security_headers()
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
-            self.wfile.write(raw)
+            if self.command != "HEAD":
+                self.wfile.write(raw)
 
         def _send_text(
             self,
@@ -380,7 +400,8 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Disposition", disposition)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
-            self.wfile.write(raw)
+            if self.command != "HEAD":
+                self.wfile.write(raw)
 
         def _read_json(self) -> dict[str, Any]:
             transfer_enc = self.headers.get("Transfer-Encoding", "").strip().lower()
@@ -408,6 +429,9 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
             parsed_url = urlsplit(self.path)
             return parsed_url.path, parse_qs(parsed_url.query)
 
+        def do_HEAD(self) -> None:  # noqa: N802
+            self.do_GET()
+
         def do_GET(self) -> None:  # noqa: N802
             try:
                 req_path, query = self._parse_request_target()
@@ -421,7 +445,7 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
             elif req_path == "/healthz":
-                self._send_json(200, {"ok": True, "version": "0.7.0", "entries": len(guard.ledger.entries)})
+                self._send_json(200, {"ok": True, "version": "0.8.0", "entries": len(guard.ledger.entries)})
             elif req_path == "/api/scenarios":
                 self._send_json(200, DEMO_SCENARIOS)
             elif req_path == "/api/vendors":
@@ -430,8 +454,9 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 rules = guard.list_rules()
                 self._send_json(200, {"count": len(rules), "rules": rules})
             elif req_path == "/api/ledger":
-                entries = guard.ledger.entries
                 raw_limit = (query.get("limit") or [""])[0].strip()
+                raw_decision = (query.get("decision") or [""])[0].strip()
+                limit_n: int | None = None
                 if raw_limit:
                     try:
                         limit_n = int(raw_limit)
@@ -441,7 +466,11 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                     if limit_n <= 0 or limit_n > 1000:
                         self._send_json(400, {"error": "Invalid limit query parameter (must be 1..1000)"})
                         return
-                    entries = entries[-limit_n:]
+                try:
+                    entries = guard.filter_ledger(limit=limit_n, decision=raw_decision or None)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
                 self._send_json(
                     200,
                     {
@@ -500,13 +529,13 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 else:
                     self._send_json(404, {"error": "not found"})
             except PayloadTooLargeError as exc:
-                self._send_json(413, {"error": str(exc)})
+                self._send_json(413, {"error": str(exc)}, close_conn=True)
             except PermissionError as exc:
                 self._send_json(409, {"error": str(exc)})
             except KeyError as exc:
                 self._send_json(404, {"error": str(exc)})
             except (ValueError, json.JSONDecodeError) as exc:
-                self._send_json(400, {"error": str(exc)})
+                self._send_json(400, {"error": str(exc)}, close_conn=True)
 
     return TreasuryHandler
 

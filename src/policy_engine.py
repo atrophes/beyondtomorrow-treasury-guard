@@ -178,21 +178,23 @@ _CONFUSABLES = str.maketrans(
     }
 )
 
-# Explicit monetary totals in untrusted invoice_text (requires symbol or currency code, never matches INV-1001).
+# Explicit monetary totals in untrusted invoice_text (requires symbol or currency code in unanchored scans, never matches INV-1001).
 _CCY_CODE_RE = r"USD[CT]?|EUR|GBP|CAD|SGD"
+_NUM_RE = r"(?:\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)(?!(?:\.\d|\d))"
 _AMOUNT_SUBPATTERN = (
-    rf"(?:(?P<pre_ccy>{_CCY_CODE_RE})\s*(?P<pre_sym>[$€£])\s*(?P<num0>\d{{1,3}}(?:,\d{{3}})*(?:\.\d{{1,2}})?|\d+(?:\.\d{{1,2}})?))"
-    rf"|(?:(?P<cs_sym>[CS]\$)\s*(?P<num_cs>\d{{1,3}}(?:,\d{{3}})*(?:\.\d{{1,2}})?|\d+(?:\.\d{{1,2}})?))"
-    rf"|(?:(?P<sym>[$€£])\s*(?P<num1>\d{{1,3}}(?:,\d{{3}})*(?:\.\d{{1,2}})?|\d+(?:\.\d{{1,2}})?)(?:\s*(?P<post_ccy>{_CCY_CODE_RE})\b)?)"
-    rf"|(?:(?P<num2>\d{{1,3}}(?:,\d{{3}})*(?:\.\d{{1,2}})?|\d+(?:\.\d{{1,2}})?)\s*(?P<ccy>{_CCY_CODE_RE})\b)"
-    rf"|(?:\b(?P<ccy2>{_CCY_CODE_RE})\s+(?P<num3>\d{{1,3}}(?:,\d{{3}})*(?:\.\d{{1,2}})?|\d+(?:\.\d{{1,2}})?))"
+    rf"(?:(?P<pre_ccy>{_CCY_CODE_RE})\s*(?P<pre_sym>[$€£])\s*(?P<num0>{_NUM_RE}))"
+    rf"|(?:(?P<cs_sym>(?:CA|SG|US|[CS])\$)\s*(?P<num_cs>{_NUM_RE}))"
+    rf"|(?:(?P<sym>[$€£])\s*(?P<num1>{_NUM_RE})(?:\s*(?P<post_ccy>{_CCY_CODE_RE})\b)?)"
+    rf"|(?:(?P<num2>{_NUM_RE})\s*(?P<ccy>{_CCY_CODE_RE})\b)"
+    rf"|(?:\b(?P<ccy2>{_CCY_CODE_RE})\s+(?P<num3>{_NUM_RE}))"
 )
 _INVOICE_AMOUNT_RE = re.compile(_AMOUNT_SUBPATTERN, re.I)
 _TOTAL_ANCHOR_RE = re.compile(
-    rf"(?:total\s+due|grand\s+total|amount\s+due|balance\s+due|net\s+payable|invoice\s+total|amount\s+payable|total\s+amount)\s*[:=]?\s*(?:{_AMOUNT_SUBPATTERN})",
+    rf"(?:total\s+due|grand\s+total|amount\s+due|balance\s+due|net\s+payable|invoice\s+total|amount\s+payable|total\s+amount)\s*[:=]?\s*(?:{_AMOUNT_SUBPATTERN}|(?P<num_bare>(?:\d{{1,3}}(?:,\d{{3}})+|\d+)(?:\.\d{{1,2}})?)(?!(?:\.\d|\d|-)))",
     re.I,
 )
-_SYM_TO_CCY = {"$": "USD", "€": "EUR", "£": "GBP", "C$": "CAD", "S$": "SGD"}
+_SYM_TO_CCY = {"$": "USD", "€": "EUR", "£": "GBP", "C$": "CAD", "CA$": "CAD", "S$": "SGD", "SG$": "SGD", "US$": "USD"}
+VALID_DECISIONS = frozenset({"ALLOW", "REQUIRE_DUAL_APPROVAL", "BLOCK"})
 
 
 def _collect_amount_matches(pattern: re.Pattern[str], invoice_text: str) -> list[tuple[Decimal, str | None]]:
@@ -200,8 +202,10 @@ def _collect_amount_matches(pattern: re.Pattern[str], invoice_text: str) -> list
     if not invoice_text:
         return found
     normalized_text = invoice_text if invoice_text.isascii() else _fold_text(invoice_text)
+    group_names = pattern.groupindex
     for m in pattern.finditer(normalized_text):
-        raw_num = (m.group("num0") or m.group("num_cs") or m.group("num1") or m.group("num2") or m.group("num3") or "").replace(",", "")
+        num_bare = m.group("num_bare") if "num_bare" in group_names else None
+        raw_num = (m.group("num0") or m.group("num_cs") or m.group("num1") or m.group("num2") or m.group("num3") or num_bare or "").replace(",", "")
         if not raw_num:
             continue
         try:
@@ -395,27 +399,30 @@ def _scan_text_for_smuggling(text: str) -> list[tuple[str, str]]:
     cleaned = text if text.isascii() else _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", text))
     candidates: list[str] = [cleaned]
     seen_candidates: set[str] = {cleaned}
-    current = cleaned
-    for _ in range(2):
-        next_variants: list[str] = []
-        if "%" in current:
-            try:
-                decoded_pct = unquote(current)
-                if decoded_pct not in seen_candidates:
-                    seen_candidates.add(decoded_pct)
-                    candidates.append(decoded_pct)
-                    next_variants.append(decoded_pct)
-            except Exception:
-                pass
-        if "&" in current:
-            decoded_html = html.unescape(current)
-            if decoded_html not in seen_candidates:
-                seen_candidates.add(decoded_html)
-                candidates.append(decoded_html)
-                next_variants.append(decoded_html)
-        if not next_variants:
+    frontier: list[str] = [cleaned]
+    for _ in range(3):
+        next_frontier: list[str] = []
+        for current in frontier:
+            if len(candidates) >= 16:
+                break
+            if "%" in current:
+                try:
+                    decoded_pct = unquote(current)
+                    if decoded_pct not in seen_candidates:
+                        seen_candidates.add(decoded_pct)
+                        candidates.append(decoded_pct)
+                        next_frontier.append(decoded_pct)
+                except Exception:
+                    pass
+            if "&" in current:
+                decoded_html = html.unescape(current)
+                if decoded_html not in seen_candidates:
+                    seen_candidates.add(decoded_html)
+                    candidates.append(decoded_html)
+                    next_frontier.append(decoded_html)
+        if not next_frontier or len(candidates) >= 16:
             break
-        current = next_variants[0]
+        frontier = next_frontier
 
     matched_names: set[str] = set()
     for variant in candidates:
@@ -643,6 +650,7 @@ class TreasuryGuard:
                         )
                     elif action == "REJECT":
                         self._rejected_usd_total += amt_dec
+        self._auto_tx_seq = max(self._auto_tx_seq, len(self._seen_tx_ids))
 
     def _record_finding(
         self,
@@ -1234,6 +1242,22 @@ class TreasuryGuard:
     def pending_approvals(self) -> list[dict[str, Any]]:
         with self._lock:
             return list(self._pending_approvals.values())
+
+    def filter_ledger(self, limit: int | None = None, decision: str | None = None) -> list[dict[str, Any]]:
+        """Return ledger entries optionally filtered by evaluation decision and trailing limit."""
+        norm_decision = decision.strip().upper() if decision else ""
+        if norm_decision and norm_decision not in VALID_DECISIONS:
+            raise ValueError(f"Invalid decision filter {decision!r}; expected one of {sorted(VALID_DECISIONS)}")
+        with self._lock:
+            entries = self.ledger.entries
+            if norm_decision:
+                entries = [
+                    e for e in entries
+                    if isinstance(e.get("body"), dict) and e["body"].get("decision") == norm_decision
+                ]
+            if limit is not None:
+                entries = entries[-limit:]
+            return entries
 
     def list_vendors(self) -> list[dict[str, str]]:
         """Return approved vendor registry entries for UI/API inspection."""
