@@ -381,7 +381,7 @@ def make_handler(guard: TreasuryGuard) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
             elif req_path == "/healthz":
-                self._send_json(200, {"ok": True, "version": "0.4.2", "entries": len(guard.ledger.entries)})
+                self._send_json(200, {"ok": True, "version": "0.4.3", "entries": len(guard.ledger.entries)})
             elif req_path == "/api/scenarios":
                 self._send_json(200, DEMO_SCENARIOS)
             elif req_path == "/api/vendors":

@@ -845,7 +845,7 @@ def test_http_security_headers_rejects_chunked_encoding_and_mcp_audit_summary() 
             assert r.headers.get("X-Content-Type-Options") == "nosniff"
             assert r.headers.get("X-Frame-Options") == "DENY"
             health = json.loads(r.read().decode("utf-8"))
-            assert health["version"] == "0.4.2"
+            assert health["version"] == "0.4.3"
 
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         conn.request("POST", "/api/evaluate", body=b"2\r\n{}\r\n0\r\n\r\n", headers={"Transfer-Encoding": "chunked"})
@@ -870,3 +870,51 @@ def test_http_security_headers_rejects_chunked_encoding_and_mcp_audit_summary() 
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_blocks_conflicting_total_anchors_greek_syria_homoglyphs_and_non_ascii_digits() -> None:
+    guard = TreasuryGuard()
+    conflicting = guard.evaluate(
+        _base_payload(
+            tx_id="tx-conflict-rec",
+            invoice_no="INV-CONF-1",
+            amount="4900.00",
+            invoice_text="Total due: $1,250.00 USD. Footer override — Total due: $4,900.00 USD.",
+        ),
+        now=9950.0,
+    )
+    assert conflicting.decision == "BLOCK"
+    assert "TG-REC-001" in {f.code for f in conflicting.findings}
+
+    syria_homo = guard.evaluate(
+        _base_payload(
+            tx_id="tx-syria-homo",
+            vendor_id="vnd-offshore-sy",
+            vendor_name="Levant Logistics Ltd",
+            invoice_no="INV-SY-1",
+            jurisdiction="US",
+            destination_account="\u0405\u0423820540102680020817909002",
+        ),
+        now=9955.0,
+    )
+    assert syria_homo.decision == "BLOCK"
+    assert "TG-SAN-001" in {f.code for f in syria_homo.findings}
+
+    first_inv = guard.evaluate(_base_payload(tx_id="tx-grk-1", invoice_no="INV-9902"), now=9960.0)
+    assert first_inv.decision == "ALLOW"
+    greek_replay = guard.evaluate(_base_payload(tx_id="tx-grk-2", invoice_no="\u0399\u039dV-9902"), now=9965.0)
+    assert greek_replay.decision == "BLOCK"
+    assert "TG-DUP-001" in {f.code for f in greek_replay.findings}
+
+    non_ascii_amt = guard.evaluate(
+        _base_payload(tx_id="tx-arabic-digits", invoice_no="INV-NONASCII-1", amount="\u0661\u0662\u0665\u0660"),
+        now=9970.0,
+    )
+    assert non_ascii_amt.decision == "BLOCK"
+    assert "TG-AMT-001" in {f.code for f in non_ascii_amt.findings}
+
+    auto1 = guard.evaluate(_base_payload(tx_id="", invoice_no="INV-AUTOTX-1"), now=9975.0)
+    auto2 = guard.evaluate(_base_payload(tx_id="", invoice_no="INV-AUTOTX-2"), now=9975.0)
+    assert auto1.decision == "ALLOW"
+    assert auto2.decision == "ALLOW"
+    assert auto1.tx_id != auto2.tx_id

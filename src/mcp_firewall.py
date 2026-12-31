@@ -89,7 +89,7 @@ def handle_mcp_request(guard: TreasuryGuard, msg: dict[str, Any]) -> dict[str, A
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "treasury-guard-mcp", "version": "0.4.2"},
+                "serverInfo": {"name": "treasury-guard-mcp", "version": "0.4.3"},
             },
         )
 

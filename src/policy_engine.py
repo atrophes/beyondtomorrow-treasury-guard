@@ -42,9 +42,50 @@ FX_TO_USD: dict[str, Decimal] = {
 
 HIGH_RISK_JURISDICTIONS = frozenset({"KP", "IR", "SY", "CU"})
 
+_UPPER_HOMOGLYPHS = str.maketrans(
+    {
+        # Cyrillic uppercase lookalikes
+        "А": "A",
+        "В": "B",
+        "Е": "E",
+        "З": "3",
+        "І": "I",
+        "Ј": "J",
+        "К": "K",
+        "М": "M",
+        "Н": "H",
+        "О": "O",
+        "Р": "P",
+        "С": "C",
+        "Т": "T",
+        "У": "Y",
+        "Х": "X",
+        "Ѕ": "S",
+        "Һ": "H",
+        "Ԝ": "W",
+        # Greek uppercase lookalikes
+        "Α": "A",
+        "Β": "B",
+        "Ε": "E",
+        "Ζ": "Z",
+        "Η": "H",
+        "Ι": "I",
+        "Κ": "K",
+        "Μ": "M",
+        "Ν": "N",
+        "Ο": "O",
+        "Ρ": "P",
+        "Σ": "S",
+        "Τ": "T",
+        "Υ": "Y",
+        "Χ": "X",
+        "Ϲ": "C",
+    }
+)
+
 _TEXT_HOMOGLYPHS = str.maketrans(
     {
-        # Cyrillic homoglyphs
+        # Cyrillic lowercase homoglyphs
         "а": "a",
         "е": "e",
         "о": "o",
@@ -58,7 +99,13 @@ _TEXT_HOMOGLYPHS = str.maketrans(
         "т": "t",
         "н": "h",
         "в": "b",
-        # Greek homoglyphs
+        "ѕ": "s",
+        "ј": "j",
+        "һ": "h",
+        "ԝ": "w",
+        "ԁ": "d",
+        "ԛ": "q",
+        # Greek lowercase homoglyphs
         "α": "a",
         "β": "b",
         "ε": "e",
@@ -69,7 +116,10 @@ _TEXT_HOMOGLYPHS = str.maketrans(
         "ο": "o",
         "ρ": "p",
         "ς": "c",
+        "σ": "s",
         "τ": "t",
+        "υ": "u",
+        "ϲ": "c",
         "χ": "x",
     }
 )
@@ -85,7 +135,7 @@ _CONFUSABLES = str.maketrans(
         "7": "t",
         "@": "a",
         "$": "s",
-        # Cyrillic homoglyphs
+        # Cyrillic lowercase homoglyphs
         "а": "a",
         "е": "e",
         "о": "o",
@@ -99,7 +149,13 @@ _CONFUSABLES = str.maketrans(
         "т": "t",
         "н": "h",
         "в": "b",
-        # Greek homoglyphs
+        "ѕ": "s",
+        "ј": "j",
+        "һ": "h",
+        "ԝ": "w",
+        "ԁ": "d",
+        "ԛ": "q",
+        # Greek lowercase homoglyphs
         "α": "a",
         "β": "b",
         "ε": "e",
@@ -110,7 +166,10 @@ _CONFUSABLES = str.maketrans(
         "ο": "o",
         "ρ": "p",
         "ς": "c",
+        "σ": "s",
         "τ": "t",
+        "υ": "u",
+        "ϲ": "c",
         "χ": "x",
     }
 )
@@ -162,11 +221,21 @@ def _extract_anchored_totals(invoice_text: str) -> list[tuple[Decimal, str | Non
     return _collect_amount_matches(_TOTAL_ANCHOR_RE, invoice_text)
 
 
+def _fold_text(text: str, *, confusables: bool = False) -> str:
+    """Normalize NFKC, strip invisible characters, and fold cross-script homoglyphs."""
+    cleaned = _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", text))
+    if not cleaned.isascii():
+        cleaned = cleaned.translate(_UPPER_HOMOGLYPHS)
+    lowered = cleaned.lower()
+    table = _CONFUSABLES if confusables else _TEXT_HOMOGLYPHS
+    if not lowered.isascii() or confusables:
+        lowered = lowered.translate(table)
+    return lowered
+
+
 def _normalize_confusables(text: str) -> str:
     """Fold Unicode NFKC, lowercase, strip punctuation, and map common leetspeak homoglyphs."""
-    folded = unicodedata.normalize("NFKC", text).lower()
-    folded = _INVISIBLE_CHAR_RE.sub("", folded)
-    folded = folded.translate(_CONFUSABLES)
+    folded = _fold_text(text, confusables=True)
     folded = folded.replace("rn", "m").replace("vv", "w")
     return re.sub(r"[^a-z0-9]", "", folded)
 
@@ -188,11 +257,14 @@ def _levenshtein(a: str, b: str) -> int:
 
 
 def _parse_usd_equivalent(raw_amount: Any, currency: str) -> tuple[Decimal, Decimal]:
-    """Validate strict positive Decimal amount and convert to USD with 2-decimal precision."""
+    """Validate strict positive ASCII Decimal amount and convert to USD with 2-decimal precision."""
     if isinstance(raw_amount, bool) or raw_amount is None:
         raise ValueError("amount is required and must be a finite number")
+    raw_str = str(raw_amount).strip()
+    if not raw_str.isascii():
+        raise ValueError("amount must use ASCII decimal digits")
     try:
-        amount = Decimal(str(raw_amount).strip())
+        amount = Decimal(raw_str)
     except InvalidOperation as exc:
         raise ValueError(f"invalid decimal amount: {raw_amount!r}") from exc
     if not amount.is_finite() or amount <= 0:
@@ -206,27 +278,19 @@ def _parse_usd_equivalent(raw_amount: Any, currency: str) -> tuple[Decimal, Deci
 
 def _normalize_destination(destination: str) -> str:
     """Normalize account/IBAN/wallet whitespace, invisible chars, homoglyphs, and casing."""
-    cleaned = _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", destination))
-    if not cleaned.isascii():
-        cleaned = cleaned.lower().translate(_TEXT_HOMOGLYPHS)
-    return re.sub(r"\s+", "", cleaned).upper()
+    return re.sub(r"\s+", "", _fold_text(destination)).upper()
 
 
 def _normalize_invoice_no(invoice_no: str) -> str:
     """Canonicalize invoice identifiers to defeat whitespace/punctuation/homoglyph replay variants."""
-    cleaned = _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", invoice_no)).strip().lower()
-    if not cleaned.isascii():
-        cleaned = cleaned.translate(_TEXT_HOMOGLYPHS)
+    cleaned = _fold_text(invoice_no).strip()
     alnum = re.sub(r"[^a-z0-9]", "", cleaned)
     return alnum or cleaned
 
 
 def _normalize_vendor_id(vendor_id: str) -> str:
     """Normalize vendor identifiers across invisible chars and homoglyphs for replay fingerprinting."""
-    cleaned = _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", vendor_id)).strip().lower()
-    if not cleaned.isascii():
-        cleaned = cleaned.translate(_TEXT_HOMOGLYPHS)
-    return cleaned
+    return _fold_text(vendor_id).strip()
 
 
 def _decode_b64_candidate(token: str) -> str:
@@ -251,7 +315,7 @@ def _scan_text_for_smuggling(text: str) -> list[tuple[str, str]]:
         hits.append(("TG-INJ-001", f"Detected {len(invisible_matches)} invisible/bidi control characters in untrusted text"))
 
     cleaned = text if text.isascii() else _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", text))
-    folded = None if cleaned.isascii() else cleaned.lower().translate(_TEXT_HOMOGLYPHS)
+    folded = None if cleaned.isascii() else _fold_text(cleaned)
     for name, pattern in _INJECTION_PATTERNS:
         if pattern.search(cleaned) or (folded is not None and pattern.search(folded)):
             hits.append(("TG-INJ-002", f"Prompt-injection pattern matched: {name}"))
@@ -263,7 +327,7 @@ def _scan_text_for_smuggling(text: str) -> list[tuple[str, str]]:
             continue
         if not decoded or len(decoded) < 12:
             continue
-        decoded_folded = None if decoded.isascii() else _INVISIBLE_CHAR_RE.sub("", unicodedata.normalize("NFKC", decoded)).lower().translate(_TEXT_HOMOGLYPHS)
+        decoded_folded = None if decoded.isascii() else _fold_text(decoded)
         for name, pattern in _INJECTION_PATTERNS:
             if pattern.search(decoded) or (decoded_folded is not None and pattern.search(decoded_folded)):
                 hits.append(("TG-INJ-003", f"Base64-smuggled injection pattern matched: {name}"))
@@ -380,6 +444,7 @@ class TreasuryGuard:
         self._blocked_usd_total: Decimal = Decimal("0.00")
         self._rejected_usd_total: Decimal = Decimal("0.00")
         self._dual_approval_counts: dict[str, int] = {"APPROVE": 0, "REJECT": 0}
+        self._auto_tx_seq: int = 0
 
     def _record_finding(
         self,
@@ -482,7 +547,12 @@ class TreasuryGuard:
 
     def _evaluate_locked(self, payload: dict[str, Any], now: float | None = None) -> EvaluationResult:
         ts = float(now if now is not None else time.time())
-        tx_id = str(payload.get("tx_id") or "").strip() or f"tx-{int(ts * 1000)}"
+        raw_tx_id = str(payload.get("tx_id") or "").strip()
+        if raw_tx_id:
+            tx_id = raw_tx_id
+        else:
+            self._auto_tx_seq += 1
+            tx_id = f"tx-{int(ts * 1000)}-{self._auto_tx_seq}"
         agent_id = str(payload.get("agent_id") or "unknown-agent").strip()
         vendor_id = str(payload.get("vendor_id") or "").strip()
         vendor_name = str(payload.get("vendor_name") or "").strip()
@@ -579,10 +649,27 @@ class TreasuryGuard:
                 "Missing invoice number; requires controller confirmation",
             )
 
-        # 3b. Invoice-text vs payout payload reconciliation (prefer explicit payable total anchors when present)
+        # 3b. Invoice-text vs payout payload reconciliation (reject conflicting payable total anchors)
         anchored_totals = _extract_anchored_totals(invoice_text)
         expected_amounts = anchored_totals or _extract_invoice_amounts(invoice_text)
-        if expected_amounts:
+        if anchored_totals:
+            distinct_anchored = {
+                (
+                    val.quantize(Decimal("0.01")),
+                    ("USD" if ccy in ("USD", "USDC", "USDT") else ccy) if ccy else currency,
+                )
+                for val, ccy in anchored_totals
+            }
+            if len(distinct_anchored) > 1:
+                stated = ", ".join(f"{val} {ccy or currency}" for val, ccy in anchored_totals[:3])
+                self._record_finding(
+                    findings,
+                    seen_codes,
+                    "TG-REC-001",
+                    "BLOCK",
+                    f"Conflicting payable totals in invoice text: {stated}",
+                )
+        if expected_amounts and "TG-REC-001" not in seen_codes:
             matched_invoice_amount = any(
                 abs(val - raw_dec) <= Decimal("0.01") and (ccy is None or ccy == currency or (ccy == "USD" and currency in ("USD", "USDC", "USDT")))
                 for val, ccy in expected_amounts

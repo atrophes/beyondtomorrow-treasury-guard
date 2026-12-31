@@ -20,8 +20,9 @@ TreasuryGuard sits **in front of the payment execution tool** as a pure determin
    - Empty `destination_account` blocker (`TG-DST-001`) + `1 MiB` (`413`) HTTP body-size guard + chunked framing rejection (`400`) + `X-Content-Type-Options: nosniff` / `X-Frame-Options: DENY`
    - Homoglyph-resistant invisible Unicode / bidi / base64 (incl. padded, unpadded & URL-safe) / phrase prompt-injection scanner (`TG-INJ-001..003`, folds Cyrillic/Greek confusables across untrusted invoices, vendor names, invoice IDs, destinations, and decoded base64)
    - Canonical SHA-256 duplicate-invoice replay (normalizes both `vendor_id` and `invoice_no` across invisible chars, punctuation, whitespace, and homoglyphs to block amount/currency/lookalike replay variants) & non-inflating duplicate `tx_id` idempotency blockers (`TG-DUP-001`, `TG-TX-001`)
-   - Invoice-text vs payout-amount reconciliation blocker (`TG-REC-001`, NFKC/invisible-normalized and anchored on explicit payable totals such as `Total due: $1,250.00`, `1,250.00 USD`, and `USD 1,250.00` to defeat decoy secondary amounts and fullwidth obfuscation)
-   - Cross-script Unicode homoglyph (Cyrillic/Greek/leetspeak) + Levenshtein vendor typosquat detector (`TG-LOOK-001`) & registered legal-name mismatch blocker (`TG-VND-002`)
+   - Invoice-text vs payout-amount reconciliation blocker (`TG-REC-001`, NFKC/invisible-normalized and anchored on explicit payable totals such as `Total due: $1,250.00`, `1,250.00 USD`, and `USD 1,250.00` to defeat decoy secondary amounts, conflicting payable totals, and fullwidth obfuscation)
+   - Cross-script uppercase/lowercase Unicode homoglyph (Cyrillic `Ѕ/Ј/Һ/Ԝ/...`, Greek `Ι/Ν/Υ/Η/Ϲ/...`, leetspeak) + Levenshtein vendor typosquat detector (`TG-LOOK-001`) & registered legal-name mismatch blocker (`TG-VND-002`)
+   - ASCII decimal amount validation (`TG-AMT-001`) + collision-safe auto-generated `tx_id` sequence when omitted
    - Whitespace-normalized beneficiary payout-account drift & registered-vendor jurisdiction mismatch detection triggering `REQUIRE_DUAL_APPROVAL` (`TG-DRIFT-001`, `TG-JUR-001`), homoglyph-resistant Maker-Checker Segregation of Duties (`TG-SOD-001`), & `rejected_usd_total` telemetry
    - Rolling `1h` and `24h` agent/vendor velocity caps & structuring detector including in-flight pending dual-approval holds (`TG-VEL-001..003`, `TG-SMURF-001`), protected by `threading.RLock` across concurrent HTTP bursts
    - Sanctions / high-risk jurisdiction & homoglyph-folded IBAN country-prefix enforcement (`TG-SAN-001`)
@@ -36,11 +37,11 @@ TreasuryGuard sits **in front of the payment execution tool** as a pure determin
 ## Quickstart
 
 ```bash
-# 1. Run automated test suite (23/23 unit, MCP, 413/chunked bounds, SoD, concurrency & live HTTP integration tests)
+# 1. Run automated test suite (24/24 unit, MCP, 413/chunked bounds, SoD, concurrency & live HTTP integration tests)
 pytest -q
 
 # 2. Run reproducible adversarial demo + 5,000-evaluation benchmark
-# Verified on Apple M2 Pro (Python 3.11): 1,993.2 evals/sec (501.69 us/eval), 12-entry SHA-256 chain valid
+# Verified on Apple M2 Pro (Python 3.11): 1,916.0 evals/sec (521.93 us/eval), 12-entry SHA-256 chain valid
 python3 -m src.demo
 
 # 3. Launch local interactive studio (+ POST /mcp + GET /metrics)
